@@ -39,6 +39,28 @@ public final class Guard {
     private static boolean changed;
     /** True only during a right click on a ripe crop: a harvest mod then takes the fruit and leaves the plant. */
     static boolean harvesting;
+    /** The one plant that is being harvested; it grows again, so it may be taken in protected places too. */
+    private static BlockPos crop;
+
+    static Job harvest(BlockPos plant, Job job) {
+        return new Job() {
+            @Override
+            public String tick() {
+                crop = plant;
+                try {
+                    return job.tick();
+                } finally {
+                    crop = null;
+                }
+            }
+
+            @Override
+            public void cancel() {
+                job.cancel();
+            }
+        };
+    }
+
     /** The blocks a player has just asked for; set only while such a job is being ticked. */
     private static Predicate<BlockPos> asked;
 
@@ -117,6 +139,9 @@ public final class Guard {
         }
         if (state.hasBlockEntity()) {
             return "it holds things or has something written in it";
+        }
+        if (pos.equals(crop)) {
+            return null;
         }
         if (asked != null && Settings.now.asked && asked.test(pos)) {
             return null;

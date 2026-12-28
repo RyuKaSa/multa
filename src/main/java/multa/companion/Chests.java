@@ -378,6 +378,7 @@ final class Chests {
             if (open != null) {
                 BlockPos at = open;
                 open = null;
+                Acts.handTime();
                 if (!Job.ok(last)) {
                     full.add(at);
                     chests.remove(at);
@@ -408,7 +409,7 @@ final class Chests {
                 }
                 note(at);
                 Acts.me().closeContainer();
-                return Job.pause(4);
+                return Job.pause(4 + Acts.handTime());
             }
             if (trips++ > 400) {
                 return fail("this takes too long; moved " + moved + " items so far, nothing is lost");

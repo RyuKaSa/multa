@@ -27,13 +27,19 @@ final class Route {
     private static final int PER_TICK = 700;
     static final int MOST = 14000;
 
-    private record Node(BlockPos pos, Node from, double cost, double guess) {}
+    private record Node(BlockPos pos, Node from, double cost, double guess, int used) {}
 
     private final ServerLevel level;
     private final Predicate<BlockPos> goal;
     private final ToDoubleFunction<BlockPos> left;
     /** May it dig through what the rules allow? */
     private final boolean digs;
+    /** The hard way: also digs what drops nothing by hand, and sets blocks under itself, up to so many. */
+    private final boolean bare;
+    /** How many blocks it may set down on the way. */
+    int blocks;
+    /** Everything within reach was looked at and the goal was not there. */
+    boolean enclosed;
 
     private final PriorityQueue<Node> open = new PriorityQueue<>((a, b) -> Double.compare(a.guess, b.guess));
     private final Long2ObjectOpenHashMap<Double> best = new Long2ObjectOpenHashMap<>();
@@ -44,12 +50,13 @@ final class Route {
     List<BlockPos> path;
     boolean complete;
 
-    Route(ServerLevel level, BlockPos start, Predicate<BlockPos> goal, ToDoubleFunction<BlockPos> left, boolean digs) {
+    Route(ServerLevel level, BlockPos start, Predicate<BlockPos> goal, ToDoubleFunction<BlockPos> left, boolean digs, boolean bare) {
         this.level = level;
         this.goal = goal;
         this.left = left;
         this.digs = digs;
-        Node first = new Node(start, null, 0, left.applyAsDouble(start));
+        this.bare = bare;
+        Node first = new Node(start, null, 0, left.applyAsDouble(start), 0);
         closest = first;
         open.add(first);
         best.put(start.asLong(), (Double) 0.0);
@@ -60,6 +67,7 @@ final class Route {
         for (int i = 0; i < PER_TICK; i++) {
             Node n = open.poll();
             if (n == null || looked++ > most) {
+                enclosed = n == null;
                 finish(closest);
                 return true;
             }
@@ -168,10 +176,20 @@ final class Route {
         }
         Boolean can = diggable.get(p.asLong());
         if (can == null) {
-            can = mayDig(level, p);
+            can = mayDig(level, p) && (bare || Acts.canHarvest(state(level, p)));
             diggable.put(p.asLong(), can);
         }
-        return can ? 4 + 2 * Math.min(8, state(level, p).getDestroySpeed(level, p)) : -1;
+        if (!can) {
+            return -1;
+        }
+        double hard = state(level, p).getDestroySpeed(level, p);
+        return Acts.canHarvest(state(level, p)) ? 4 + 2 * Math.min(8, hard) : 6 + 18 * hard; // by hand it takes ages
+    }
+
+    /** A block may be set where nothing is, but not in protected places, because there it could never be taken away again. */
+    private boolean maySet(BlockPos p) {
+        BlockState s = state(level, p);
+        return s.canBeReplaced() && s.getFluidState().isEmpty() && !hurts(s) && Guard.place(level, p) == null;
     }
 
     static boolean mayDig(ServerLevel level, BlockPos p) {
@@ -192,11 +210,15 @@ final class Route {
     }
 
     private void go(Node from, BlockPos to, double cost) {
+        go(from, to, cost, 0);
+    }
+
+    private void go(Node from, BlockPos to, double cost, int sets) {
         double total = from.cost + cost;
         Double old = best.get(to.asLong());
         if (old == null || total < old - 1e-9) {
             best.put(to.asLong(), (Double) total);
-            open.add(new Node(to, from, total, total + left.applyAsDouble(to)));
+            open.add(new Node(to, from, total, total + left.applyAsDouble(to), from.used + sets));
         }
     }
 
@@ -204,6 +226,10 @@ final class Route {
         BlockPos p = n.pos;
         boolean swims = wet(level, p);
         double head = clear(p.above(2), false);
+        boolean sets = n.used < blocks && !swims && !climbs(level, p);
+        if (sets && head >= 0 && maySet(p)) { // jumps and sets a block under itself
+            go(n, p.above(), 5 + head, 1);
+        }
         for (Direction d : Direction.Plane.HORIZONTAL) {
             BlockPos q = p.relative(d);
             double feet = clear(q, true), top = clear(q.above(), false);
@@ -212,6 +238,9 @@ final class Route {
                 if (stands(level, q)) {
                     go(n, q, cost);
                 } else if (feet == 0) {
+                    if (sets && maySet(q.below())) { // a bridge
+                        go(n, q, cost + 6, 1);
+                    }
                     BlockPos down = q;
                     for (int fall = 1; fall <= 3 || wet(level, down.below()) && fall < 20; fall++) {
                         down = down.below();

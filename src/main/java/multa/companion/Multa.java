@@ -52,6 +52,8 @@ final class Multa {
     private long begged;
     /** Goes up with every error and slowly down again. */
     double faults;
+    /** From this game time on it can start on the next block. */
+    long armFree;
 
     private Multa(Saved is) {
         this.is = is;
@@ -127,13 +129,22 @@ final class Multa {
                 homeOpen = true;
                 Talk.askHome();
             }
+            brain.resume();
         });
+    }
+
+    /** Sent away by somebody: then its standing order is over too. */
+    void dismiss() {
+        if (body != null) {
+            with(() -> brain.stop());
+        }
+        exit();
     }
 
     void exit() {
         if (body != null) {
             with(() -> {
-                brain.stop();
+                brain.leave();
                 Chests.save();
                 body.leave();
                 body = null;

@@ -20,7 +20,11 @@ final class Simple {
             "\"chop 20 wood\", \"mine 10 iron\", \"make a stone pickaxe\", \"bring me 5 bread\", \"kill 3 zombies\", \"guard me\", \"follow me\", \"come here\", \"go home\", \"stay here\", \"farm\", \"sort the chests\", \"put everything in the chest\", \"sleep\", \"eat\"";
 
     /** One part of an order. With a sentence of its own it says that instead of the tool's report. */
-    private record Step(String done, Supplier<Job> run) {}
+    private record Step(String done, Supplier<Job> run, String tool, JsonObject args) {
+        Step(String done, Supplier<Job> run) {
+            this(done, run, null, null);
+        }
+    }
 
     private static final Map<String, Integer> WORDS = Map.ofEntries(
             Map.entry("a", 1),
@@ -133,13 +137,11 @@ final class Simple {
     }
 
     private static Step tool(String done, String name, Object... args) {
-        return new Step(done, () -> {
-            JsonObject a = new JsonObject();
-            for (int i = 0; i < args.length; i += 2) {
-                a.addProperty((String) args[i], args[i + 1].toString());
-            }
-            return Tools.start(name, a, 1);
-        });
+        JsonObject a = new JsonObject();
+        for (int i = 0; i < args.length; i += 2) {
+            a.addProperty((String) args[i], args[i + 1].toString());
+        }
+        return new Step(done, () -> Tools.start(name, a.deepCopy(), 1), name, a);
     }
 
     private static Step walk(String done, String to) {
@@ -194,6 +196,19 @@ final class Simple {
     /** Null if it is not understood. */
     private static List<Step> parse(String order, String who, String before) {
         Matcher m;
+        String once = order.replaceFirst(
+                "(,? (forever|endlessly|non-?stop|all day|without (stopping|an end|end|a break)|in a loop|again and again|until (i|you hear me) (say|tell you|tell) .*))+$",
+                "");
+        m = Pattern.compile("(?:keep|keep on|go on) (farm|harvest|min|dig|chop|fish|hunt|kill|breed|plant)(?:p|g)?ing\\b(.*)").matcher(once);
+        if (m.matches()) {
+            once = (m.group(1).equals("min") ? "mine" : m.group(1)) + m.group(2);
+        }
+        if (!once.equals(order)) {
+            List<Step> s = parse(once, who, before);
+            return s == null || s.size() != 1 || s.getFirst().tool == null
+                    ? null
+                    : List.of(tool("I do that until you tell me to stop.", "repeat", "tool", s.getFirst().tool, "args", s.getFirst().args));
+        }
         String here = order.matches("(chop|cut|mine|dig|break|get|bring|gather|collect) .+")
                 ? order.replaceFirst(" (from )?(right |around )?(here|nearby)$", "")
                 : order;
@@ -234,10 +249,21 @@ final class Simple {
         if (t.matches("(farm|harvest)( (everything|all|the farm|the fields?|the crops?|crops?))?")) {
             return List.of(tool(null, "farm"));
         }
-        if ((m = Pattern.compile("(?:farm|harvest) (?:the )?(wheat|carrots?|potato(?:es)?|beetroots?|nether wart)")
+        if ((m = Pattern.compile("(?:farm|harvest) (?:all |the |my )*(wheat|carrots?|potato(?:es)?|beetroots?|nether warts?|sugar ?canes?|cane|cactus|cactuses|cacti|bamboo|pumpkins?|(?:water)?melons?|(?:sweet |glow )?berries|cocoa(?: beans?)?)")
                         .matcher(t))
                 .matches()) {
             return List.of(tool(null, "farm", "crop", m.group(1)));
+        }
+        if ((m = Pattern.compile("(?:repair|fix|mend) (?:the |my |your |this )*(.+)").matcher(t)).matches()) {
+            return List.of(tool(null, "repair", "item", m.group(1).trim().replace(' ', '_')));
+        }
+        if ((m = Pattern.compile("plant (?:all |the |some |your |my )*(?:(\\d+) )?(.+)").matcher(t)).matches()) {
+            String what = m.group(2).trim().replace(' ', '_');
+            what = what.matches("(sugar_?)?canes?|sugar_canes?") ? "sugar_cane" : what;
+            return List.of(
+                    m.group(1) == null
+                            ? tool(null, "plant", "item", what)
+                            : tool(null, "plant", "item", what, "count", Integer.parseInt(m.group(1))));
         }
         if (t.matches("(sort|tidy( up)?|clean up)( (the|my|our|all))*( chests?| storage)?")) {
             return List.of(tool(null, "sort_chests"));
@@ -285,7 +311,8 @@ final class Simple {
                 .matches()) {
             Wish w = Wish.of(m.group(1) == null ? "wood" : m.group(1));
             if (wood(w.what)) {
-                return List.of(tool(null, "mine", "name", "log", "count", Math.min(256, w.or(16)), "asked", asked));
+                return List.of(tool(
+                        null, "mine", "name", "log", "count", Math.min(256, w.or(16)), "asked", asked, "unprepared", true));
             }
             String b = real(w.what, s -> ORES.containsKey(s) || block(s));
             return b == null
@@ -293,6 +320,8 @@ final class Simple {
                     : List.of(tool(
                             null,
                             "mine",
+                            "unprepared",
+                            true,
                             "name",
                             ORES.getOrDefault(b, b),
                             "count",
@@ -320,7 +349,7 @@ final class Simple {
                             .sum();
                     return hand && have >= n
                             ? () -> "ok: I have them"
-                            : tool(null, "mine", "name", "log", "count", n, "asked", asked)
+                            : tool(null, "mine", "name", "log", "count", n, "asked", asked, "unprepared", true)
                                     .run
                                     .get();
                 }));

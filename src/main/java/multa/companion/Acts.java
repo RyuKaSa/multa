@@ -64,6 +64,7 @@ final class Acts {
         me().xxa = 0;
         me().setJumping(false);
         me().setSprinting(false);
+        me().setShiftKeyDown(false);
     }
 
     static BlockHitResult ray(Vec3 to) {
@@ -74,6 +75,11 @@ final class Acts {
     /** A point of this block that can really be seen and reached, or null. */
     static BlockHitResult sight(BlockPos p) {
         return me().isWithinBlockInteractionRange(p, 0) ? sight(p, me().getEyePosition()) : null;
+    }
+
+    /** Is any side of this block in view, however far away? */
+    static boolean seen(BlockPos p) {
+        return sight(p, me().getEyePosition()) != null;
     }
 
     /** Would it be seen and reached by somebody standing there? */
@@ -195,6 +201,46 @@ final class Acts {
                         >= 0;
     }
 
+    private static final List<String> TOOLS = List.of(
+            "wooden_pickaxe",
+            "stone_pickaxe",
+            "iron_pickaxe",
+            "diamond_pickaxe",
+            "wooden_shovel",
+            "wooden_axe",
+            "wooden_hoe",
+            "wooden_sword",
+            "shears");
+
+    /** The simplest tool with which this block drops something, or an empty text if none is known. */
+    static String toolFor(BlockState s) {
+        return TOOLS.stream()
+                .filter(t -> Recipes.stack(t).isCorrectToolForDrops(s))
+                .findFirst()
+                .orElse("");
+    }
+
+    /** Why this block cannot be dug usefully right now. */
+    static String lacks(BlockState s) {
+        String tool = toolFor(s);
+        int old = slot(t -> t.isCorrectToolForDrops(s));
+        return Things.id(s) + " drops nothing without " + (tool.isEmpty() ? "a special tool" : "a " + tool)
+                + (tool.matches("(wooden|stone|iron)_.*") ? " or better" : "")
+                + (old < 0
+                        ? ", and there is none in your bag"
+                        : "; your " + Things.id(me().getInventory().getItem(old))
+                                + " is nearly broken, so I keep it (the tool repair mends it at an anvil)")
+                + ". Get or craft a new one first";
+    }
+
+    /** What it builds steps and bridges from. */
+    private static final java.util.regex.Pattern RUBBLE = java.util.regex.Pattern.compile(
+            "dirt|coarse_dirt|cobblestone|cobbled_deepslate|stone|deepslate|andesite|diorite|granite|tuff|netherrack|blackstone|basalt|end_stone");
+
+    static boolean rubble(ItemStack s) {
+        return !s.isEmpty() && RUBBLE.matcher(Things.id(s)).matches();
+    }
+
     // ---- walking
 
     /** Walks until the goal holds. With digs it also makes its way through ground that the rules allow. */
@@ -211,6 +257,12 @@ final class Acts {
         int patience = 4;
 
         private Job dig;
+        /** No way on foot: for this plan it may dig stairs, with bare hands if need be, and set blocks under itself. */
+        private boolean escaping;
+        /** Plans made the hard way so far, and those on foot that led nowhere. */
+        private int hard, lost;
+        /** May it change the land when there is no other way? Not where a closed door means that nobody shall come in. */
+        boolean adapts;
         private BlockPos door;
         private Vec3 last = Vec3.ZERO;
 
@@ -219,6 +271,13 @@ final class Acts {
             this.left = left;
             this.digs = digs;
             this.to = to;
+            adapts = digs;
+        }
+
+        /** If need be with stairs, steps and bridges of its own. */
+        Walk anyhow() {
+            adapts = true;
+            return this;
         }
 
         static Walk near(BlockPos target, double distance, boolean digs) {
@@ -226,9 +285,55 @@ final class Acts {
             return new Walk(p -> p.distSqr(target) <= d, p -> flat(p, target), digs, Things.at(target));
         }
 
+        /** To a creature: near it and with nothing in between, so not to the other side of its wall. */
+        static Walk to(Entity e) {
+            BlockPos target = e.blockPosition();
+            Vec3 eye = e.getEyePosition();
+            return new Walk(
+                    p -> p.distSqr(target) <= 5
+                            && level().clip(new ClipContext(
+                                                    Vec3.atBottomCenterOf(p).add(0, 1.62, 0),
+                                                    eye,
+                                                    ClipContext.Block.COLLIDER,
+                                                    ClipContext.Fluid.NONE,
+                                                    me()))
+                                            .getType()
+                                    == HitResult.Type.MISS,
+                    p -> flat(p, target),
+                    false,
+                    Things.at(target));
+        }
+
         static double flat(BlockPos p, BlockPos q) {
             double x = Math.abs(p.getX() - q.getX()), z = Math.abs(p.getZ() - q.getZ());
             return Math.max(x, z) + 0.42 * Math.min(x, z) + 0.6 * Math.abs(p.getY() - q.getY());
+        }
+
+        /** In the middle of digging or building its way; then a new plan for every step of the player would never get anywhere. */
+        boolean busy() {
+            return escaping && path != null;
+        }
+
+        private Route plan(BlockPos here) {
+            Route r = new Route(level(), here, goal, left, digs || escaping, escaping);
+            r.blocks = escaping ? have(Acts::rubble) : 0;
+            return r;
+        }
+
+        /** Jumps and sets a block under itself. */
+        private static String rise(BlockPos from, Predicate<ItemStack> what) {
+            Vec3 me = me().position();
+            double x = from.getX() + 0.5 - me.x, z = from.getZ() + 0.5 - me.z;
+            if (Math.hypot(x, z) > 0.2) {
+                turn((float) (Mth.atan2(z, x) * Mth.RAD_TO_DEG) - 90, 30);
+                me().zza = 0.4F;
+                me().setJumping(false);
+                return null;
+            }
+            me().zza = 0;
+            me().setSprinting(false);
+            me().setJumping(me().onGround());
+            return me.y >= from.getY() + 1.0 ? place(from, what) : null;
         }
 
         private String end(String text) {
@@ -269,16 +374,29 @@ final class Acts {
                     fruitless = now < before - 1.5 ? 0 : fruitless + 1;
                     before = Math.min(before, now);
                     if (fruitless > patience || plans++ > 60) {
-                        return end(FAILED + "no way to " + to + (digs ? "" : " on foot") + "; stopped at "
+                        return end(FAILED + "no way to " + to + (adapts ? ", not even by digging or with blocks from the bag" : " on foot") + "; stopped at "
                                 + Things.at(here));
                     }
                     still();
-                    route = new Route(level(), here, goal, left, digs);
+                    if (fruitless == 0) {
+                        lost = 0;
+                    }
+                    escaping = adapts && patience >= 4 && (lost >= 2 || hard >= 4);
+                    route = plan(here);
                     route.most = patience < 4 ? 2500 : Route.MOST;
                 }
                 if (!route.step()) {
                     return null;
                 }
+                if (!route.complete && !escaping && adapts && patience >= 4) {
+                    lost++;
+                    if (route.enclosed) { // shut in, for example in a pit it dug itself
+                        escaping = true;
+                        route = plan(here);
+                        return null;
+                    }
+                }
+                hard += escaping ? 1 : 0;
                 path = route.path;
                 boolean complete = route.complete;
                 route = null;
@@ -300,28 +418,32 @@ final class Acts {
             BlockPos next = path.get(at);
             Vec3 aim = Vec3.atBottomCenterOf(next), me = me().position();
             double flat = Math.hypot(aim.x - me.x, aim.z - me.z), up = next.getY() - me.y;
-            if (flat < 0.35 && up < 0.6 && up > -0.9 || flat < 0.35 && me().isInWater() && Math.abs(up) < 0.8) {
+            BlockPos from = path.get(at - 1);
+            boolean pillar = escaping && next.equals(from.above()) && !Route.stands(level(), next);
+            if (!pillar && flat < 0.35 && up < 0.6 && up > -0.9 || flat < 0.35 && me().isInWater() && Math.abs(up) < 0.8) {
                 at++;
                 still = 0;
                 return null;
             }
-            BlockPos from = path.get(at - 1);
             for (BlockPos p : next.getY() > from.getY()
                     ? List.of(from.above(2), next.above(), next)
-                    : List.of(next.above(), next, next.above(Math.max(1, from.getY() - next.getY() + 1)))) {
+                    : List.of(next.above(Math.max(1, from.getY() - next.getY() + 1)), next.above(), next)) {
                 boolean feet = p.equals(next);
                 if (!Route.free(level(), p, feet)) {
-                    if (!digs || !Route.mayDig(level(), p)) {
+                    if (!digs && !escaping || !Route.mayDig(level(), p)) {
                         path = null;
                         return null;
                     }
                     still();
-                    dig = new Dig(p, true);
+                    Dig d = new Dig(p, true);
+                    d.bare = escaping;
+                    dig = d;
                     return null;
                 }
                 openDoor(p, feet);
             }
             openDoor(from, true);
+            boolean bridge = escaping && next.getY() == from.getY() && !Route.stands(level(), next);
             still = me.distanceToSqr(last) < 0.0009 ? still + 1 : Math.max(0, still - 1);
             last = me;
             if (still > 25) {
@@ -329,6 +451,23 @@ final class Acts {
                 still = 0;
                 return null;
             }
+            if (pillar) {
+                String r = rise(from, Acts::rubble);
+                path = r == null || Job.ok(r) ? path : null;
+                return null;
+            }
+            if (bridge) { // sneaks to the edge and sets the block against the side of the one it stands on
+                me().setSprinting(false);
+                me().setJumping(false);
+                me().setShiftKeyDown(true);
+                turn((float) (Mth.atan2(aim.z - me.z, aim.x - me.x) * Mth.RAD_TO_DEG) - 90, 60);
+                me().zza = 0.3F;
+                if (me().onGround() && Math.hypot(me.x - from.getX() - 0.5, me.z - from.getZ() - 0.5) > 0.55) {
+                    place(next.below(), Acts::rubble);
+                }
+                return null;
+            }
+            me().setShiftKeyDown(false);
             turn((float) (Mth.atan2(aim.z - me.z, aim.x - me.x) * Mth.RAD_TO_DEG) - 90, up > 0.5 ? -15 : 5);
             me().zza = flat < 0.15 ? 0 : 1;
             boolean straight = at + 2 < path.size()
@@ -393,6 +532,34 @@ final class Acts {
         }
     }
 
+    /** Jumps and sets this block under itself. */
+    static Job up(BlockPos feet, Predicate<ItemStack> what) {
+        BlockPos from = feet.immutable();
+        return new Job() {
+            private int time;
+
+            @Override
+            public String tick() {
+                if (!Route.free(level(), from.above(2), false)) {
+                    return FAILED + "no room above your head; first dig " + Things.at(from.above(2));
+                }
+                if (slot(what) < 0) {
+                    return FAILED + "no such block in the bag";
+                }
+                String r = time++ > 80 ? FAILED + "could not get up" : Walk.rise(from, what);
+                if (r != null) {
+                    still();
+                }
+                return Job.ok(r) ? "ok: you stand one higher now" : r;
+            }
+
+            @Override
+            public void cancel() {
+                still();
+            }
+        };
+    }
+
     /** To a place from where the block can be seen and touched. */
     static Job reach(BlockPos target, boolean digs) {
         return new Job.Script() {
@@ -427,6 +594,8 @@ final class Acts {
         private final boolean through;
         private BlockState state;
         private float done;
+        /** Also when nothing will drop, because the right tool is missing. */
+        boolean bare;
 
         /** through: also when something thin is in front, as on the way through the ground. */
         Dig(BlockPos pos, boolean through) {
@@ -449,24 +618,34 @@ final class Acts {
                 if (now.getDestroySpeed(level(), pos) < 0) {
                     return FAILED + "this block cannot be broken";
                 }
+                if (!bare && !canHarvest(now)) {
+                    return FAILED + lacks(now);
+                }
                 state = now;
                 done = 0;
                 bestTool(now);
             }
-            if (!me().isWithinBlockInteractionRange(pos, 0.5) || !through && sight(pos) == null) {
+            if (!me().isWithinBlockInteractionRange(pos, 0) || !through && sight(pos) == null) {
                 clean();
                 return FAILED + "the block is out of reach";
             }
             face(Vec3.atCenterOf(pos));
+            long time = level().getGameTime();
+            if (time < Multa.cur.armFree && Multa.cur.armFree - time < 20) {
+                return null;
+            }
             if (me().tickCount % 5 == 0) {
                 swing();
             }
+            boolean atOnce = done == 0;
             done += now.getDestroyProgress(me(), level(), pos);
             if (done < 1) {
                 level().destroyBlockProgress(me().getId(), pos, (int) (done * 10));
                 return null;
             }
             clean();
+            // the game makes a player wait five ticks after a block and start anew; soft things go one per tick
+            Multa.cur.armFree = time + (atOnce ? 1 : 7);
             me().gameMode.destroyBlock(pos);
             return level().getBlockState(pos) == now ? FAILED + "the block did not break" : "ok";
         }
@@ -499,6 +678,16 @@ final class Acts {
         if (!me().isWithinBlockInteractionRange(pos, 0)) {
             return Job.FAILED + "too far away to place something there";
         }
+        boolean hidden = false;
+        if (me().getMainHandItem().getItem() instanceof BlockItem b
+                && !b.getBlock().defaultBlockState().canSurvive(level(), pos)
+                && level().getBlockState(pos.below()).isSolidRender()) {
+            String what_ = Things.id(me().getMainHandItem());
+            return Job.FAILED + what_ + " cannot live at " + Things.at(pos)
+                    + (what_.equals("sugar_cane")
+                            ? "; it needs grass, dirt or sand with water directly beside that block"
+                            : "; it needs other ground") + ". The tool plant finds good places by itself";
+        }
         for (Direction d : List.of(
                 Direction.DOWN, Direction.NORTH, Direction.SOUTH, Direction.WEST, Direction.EAST, Direction.UP)) {
             BlockPos on = pos.relative(d);
@@ -507,6 +696,11 @@ final class Acts {
                 continue;
             }
             Vec3 touch = Vec3.atCenterOf(pos).add(d.getStepX() * 0.5, d.getStepY() * 0.5, d.getStepZ() * 0.5);
+            BlockHitResult seen = ray(touch.add(touch.subtract(me().getEyePosition()).normalize().scale(0.05)));
+            if (seen.getType() == HitResult.Type.BLOCK && !seen.getBlockPos().equals(on) && !seen.getBlockPos().equals(pos)) {
+                hidden = true;
+                continue;
+            }
             face(touch);
             boolean sneak = s.hasBlockEntity()
                     || s.getMenuProvider(level(), on) != null
@@ -526,7 +720,29 @@ final class Acts {
             }
         }
         return Job.FAILED + "it cannot be placed at " + Things.at(pos)
-                + "; it needs something solid next to it and free space";
+                + (hidden
+                        ? "; from here something is in the way"
+                        : "; it needs something solid next to it and free space");
+    }
+
+    /** Could somebody standing there set a block at this position? */
+    static boolean placeable(BlockPos pos, BlockPos feet) {
+        Vec3 eye = Vec3.atBottomCenterOf(feet).add(0, 1.62, 0);
+        for (Direction d : Direction.values()) {
+            BlockPos on = pos.relative(d);
+            BlockState s = level().getBlockState(on);
+            if (s.canBeReplaced() || s.getShape(level(), on).isEmpty()) {
+                continue;
+            }
+            Vec3 touch = Vec3.atCenterOf(pos).add(d.getStepX() * 0.5, d.getStepY() * 0.5, d.getStepZ() * 0.5);
+            Vec3 end = touch.add(touch.subtract(eye).normalize().scale(0.05));
+            BlockHitResult hit = level()
+                    .clip(new ClipContext(eye, end, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, me()));
+            if (hit.getType() == HitResult.Type.MISS || hit.getBlockPos().equals(on) || hit.getBlockPos().equals(pos)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Right-clicks a block with what is in the hand. */
@@ -550,6 +766,10 @@ final class Acts {
     }
 
     // ---- creatures
+
+    static boolean touches(Entity e) {
+        return e.isAlive() && me().isWithinEntityInteractionRange(e, 0) && sees(e);
+    }
 
     static boolean sees(Entity e) {
         return me().hasLineOfSight(e);
@@ -627,8 +847,13 @@ final class Acts {
         /** One blow, as soon as the arm is ready again. */
         static void hit(Entity target) {
             face(target.getBoundingBox().getCenter());
+            ItemStack before = me().getMainHandItem();
+            weapon();
+            if (me().getMainHandItem() != before) { // a new weapon has to be raised first
+                me().resetAttackStrengthTicker();
+                return;
+            }
             if (me().getAttackStrengthScale(0.5F) >= 0.95F) {
-                weapon();
                 me().attack(target);
                 swing();
                 me().resetAttackStrengthTicker();
@@ -797,7 +1022,18 @@ final class Acts {
         return s.container == me().getInventory();
     }
 
+    /** Clicks in windows since the last time somebody asked. */
+    private static int clicks;
+
+    /** How long a hand would have needed for what was just moved. */
+    static int handTime() {
+        int t = Math.min(100, clicks * 3);
+        clicks = 0;
+        return t;
+    }
+
     static void click(int slot, int button, ContainerInput how) {
+        clicks++;
         me().containerMenu.clicked(slot, button, how, me());
         me().containerMenu.broadcastChanges();
     }
@@ -845,9 +1081,11 @@ final class Acts {
                             || !empty && !ItemStack.isSameItemSameComponents(t.getItem(), kind)) {
                         continue;
                     }
+                    int saved = clicks; // laying down one by one is a single drag of the mouse
                     for (; rest > 0 && (t.hasItem() ? t.getItem().getCount() : 0) < t.getMaxStackSize(kind); rest--) {
                         click(t.index, 1, ContainerInput.PICKUP);
                     }
+                    clicks = saved + 1;
                 }
             }
             click(s.index, 0, ContainerInput.PICKUP);

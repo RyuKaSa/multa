@@ -118,7 +118,12 @@ public final class Body extends ServerPlayer {
             level().getChunkSource().move(this);
         }
         super.tick();
+        double x = getX(), y = getY(), z = getZ();
         doTick();
+        double dx = getX() - x, dy = getY() - y, dz = getZ() - z;
+        if (dx * dx + dy * dy + dz * dz < 25) { // the game counts this only for players with a client: sprinting makes hungry
+            checkMovementStatistics(dx, dy, dz);
+        }
         if (tickCount % 1200 == 0) { // it does not need sleep, so nobody gets phantoms because of it
             resetStat(Stats.CUSTOM.get(Stats.TIME_SINCE_REST));
         }

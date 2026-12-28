@@ -1,5 +1,6 @@
 package multa.companion;
 
+import com.google.gson.JsonObject;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -27,6 +28,8 @@ import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.monster.Enemy;
 import net.minecraft.world.inventory.AbstractCraftingMenu;
 import net.minecraft.world.inventory.AbstractFurnaceMenu;
+import net.minecraft.world.inventory.AnvilMenu;
+import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.inventory.ContainerInput;
 import net.minecraft.world.inventory.CraftingMenu;
 import net.minecraft.world.inventory.MerchantMenu;
@@ -37,6 +40,7 @@ import net.minecraft.world.level.block.BedBlock;
 import net.minecraft.world.level.block.CropBlock;
 import net.minecraft.world.level.block.NetherWartBlock;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.level.levelgen.Heightmap;
@@ -84,6 +88,9 @@ final class Works {
             }
         }
         out.sort(Comparator.comparingDouble(p -> p.distSqr(me)));
+        int[] looks = {400};
+        out.removeIf(p -> Things.id(Acts.level().getBlockState(p)).matches(".*_ore|ancient_debris")
+                && (looks[0]-- <= 0 || !Acts.seen(p))); // a cave behind the rock is open too, but nobody could know
         return out.size() > most ? out.subList(0, most) : out;
     }
 
@@ -137,7 +144,8 @@ final class Works {
                         p -> Math.abs(p.getX() - to.getX()) + Math.abs(p.getZ() - to.getZ()) < 12,
                         p -> Acts.Walk.flat(p.atY(0), to.atY(0)),
                         false,
-                        "new land");
+                        "new land")
+                        .anyhow();
             }
 
             private final BlockPos start = here();
@@ -256,7 +264,7 @@ final class Works {
             Job next() {
                 return switch (step++) {
                     case 0 -> new Acts.Dig(p, false);
-                    case 1 -> Acts.gather(4);
+                    case 1 -> Acts.gather(6);
                     default -> done("ok");
                 };
             }
@@ -304,12 +312,203 @@ final class Works {
         };
     }
 
+    /** Mends a tool or armour from the bag at an anvil with its material; enchantments and the name stay. */
+    static Job repair(String name) {
+        return new Job.Script() {
+            private int step, units;
+            private int slot = -1;
+            private String item = "", material = "";
+            private List<BlockPos> anvils;
+            private BlockPos anvil;
+            private boolean tried;
+
+            private int worn() {
+                int best = -1, most = 0;
+                for (int i = 0; i < 36; i++) {
+                    ItemStack s = Acts.me().getInventory().getItem(i);
+                    String id = Things.id(s);
+                    if (s.isDamaged() && (name.isEmpty() || id.equals(name) || id.endsWith("_" + name))) {
+                        int worth = s.getDamageValue() + (s.isEnchanted() ? 100000 : 0);
+                        if (worth > most) {
+                            most = worth;
+                            best = i;
+                        }
+                    }
+                }
+                return best;
+            }
+
+            private void lay(AnvilMenu menu, int from, int to, int n) {
+                int s = menu.findSlot(Acts.me().getInventory(), from).orElseThrow();
+                Acts.click(s, 0, ContainerInput.PICKUP);
+                for (int i = 0; i < n; i++) {
+                    Acts.click(to, 1, ContainerInput.PICKUP);
+                }
+                if (!menu.getCarried().isEmpty()) {
+                    Acts.click(s, 0, ContainerInput.PICKUP);
+                }
+            }
+
+            @Override
+            Job next() {
+                if (step == 0) {
+                    slot = worn();
+                    if (slot < 0) {
+                        return fail("there is no damaged " + (name.isEmpty() ? "tool" : name)
+                                + " in your bag (what you wear has to be taken off first)");
+                    }
+                    ItemStack s = Acts.me().getInventory().getItem(slot);
+                    item = Things.id(s);
+                    Map<String, Integer> all = new HashMap<>();
+                    bag().forEach((i, n) -> {
+                        if (s.isValidRepairItem(Recipes.stack(i))) {
+                            all.merge(i, n, Integer::sum);
+                        }
+                    });
+                    for (var c : Chests.with(i -> s.isValidRepairItem(Recipes.stack(i)))) {
+                        if (c.getKey().closerThan(here(), 120) && Chests.seen(c.getKey()) != null) {
+                            Chests.seen(c.getKey()).items.forEach((i, n) -> {
+                                if (s.isValidRepairItem(Recipes.stack(i))) {
+                                    all.merge(i, n, Integer::sum);
+                                }
+                            });
+                        }
+                    }
+                    var most = all.entrySet().stream().max(Map.Entry.comparingByValue()).orElse(null);
+                    if (most == null) {
+                        String what = BuiltInRegistries.ITEM.stream()
+                                .filter(i -> s.isValidRepairItem(i.getDefaultInstance()))
+                                .limit(3)
+                                .map(i -> Things.id(i.getDefaultInstance()))
+                                .collect(java.util.stream.Collectors.joining(" or "));
+                        return fail(what.isEmpty()
+                                ? item + " cannot be repaired with a material"
+                                : "to repair the " + item + " you need " + what
+                                        + "; there is none in your bag or in a chest you have looked into (see chests)");
+                    }
+                    material = most.getKey();
+                    int quarter = Math.max(1, s.getMaxDamage() / 4);
+                    units = Math.min(Math.min(4, (s.getDamageValue() + quarter - 1) / quarter), most.getValue());
+                    anvils = find(b -> Things.id(b).matches("(chipped_|damaged_)?anvil"), 48, 8);
+                    if (anvils.isEmpty()) {
+                        return fail("no anvil within 48 blocks; without one the enchantments cannot be kept");
+                    }
+                    step = 1;
+                    Get get = new Get(material, units, Set.of());
+                    get.stored = true;
+                    return get;
+                }
+                if (step == 1) {
+                    units = Math.min(units, Acts.have(material));
+                    if (units == 0) {
+                        return fail("there is no " + material + " any more in the chests where I had seen some; look into the chests again or give me some");
+                    }
+                    anvil = anvils.removeFirst();
+                    step = 2;
+                    return Acts.open(anvil);
+                }
+                if (step == 2) {
+                    if (!(Acts.me().containerMenu instanceof AnvilMenu menu)) {
+                        if (!anvils.isEmpty()) {
+                            anvil = anvils.removeFirst();
+                            return Acts.open(anvil);
+                        }
+                        return fail("cannot use the anvil at " + Things.at(anvil) + ": " + last.replace(FAILED, ""));
+                    }
+                    slot = worn();
+                    int stuff = Acts.slot(s -> Things.id(s).equals(material));
+                    if (slot < 0 || stuff < 0) {
+                        Acts.me().closeContainer();
+                        return fail("the " + item + " or the " + material + " is gone");
+                    }
+                    ItemStack tool = Acts.me().getInventory().getItem(slot);
+                    if (tool.getCustomName() != null) {
+                        menu.setItemName(tool.getCustomName().getString()); // else the anvil takes the name away
+                    }
+                    Acts.handTime();
+                    lay(menu, slot, 0, 1);
+                    lay(menu, stuff, 1, units);
+                    step = 3;
+                    return Job.pause(10);
+                }
+                if (step == 3) {
+                    if (!(Acts.me().containerMenu instanceof AnvilMenu menu)) {
+                        return fail("the anvil closed; everything is back in the bag");
+                    }
+                    int have = Acts.me().experienceLevel, first = menu.getCost(), cost = first;
+                    if (cost > have && cost > 0) { // fewer pieces cost less
+                        while (cost > have && menu.getSlot(1).getItem().getCount() > 1) {
+                            Acts.click(1, 1, ContainerInput.PICKUP); // takes half
+                            int back = menu.getCarried().getCount();
+                            for (int i = 1; i < back; i++) {
+                                Acts.click(1, 1, ContainerInput.PICKUP);
+                            }
+                            for (Slot s : menu.slots) { // one piece goes back into the bag
+                                if (Acts.mine(s)
+                                        && !menu.getCarried().isEmpty()
+                                        && (!s.hasItem()
+                                                || ItemStack.isSameItemSameComponents(s.getItem(), menu.getCarried()))) {
+                                    Acts.click(s.index, 0, ContainerInput.PICKUP);
+                                }
+                            }
+                            cost = menu.getCost();
+                        }
+                    }
+                    ItemStack out = menu.getSlot(2).getItem();
+                    if (out.isEmpty() || cost > have) {
+                        Acts.me().closeContainer();
+                        return fail(
+                                out.isEmpty() || first >= 40
+                                        ? "the anvil refuses the " + item + ": it was repaired or enchanted too often, or the material does not fit"
+                                        : "not enough experience: repairing the " + item + " costs at least " + cost
+                                                + " levels and you have " + have
+                                                + ". Nothing was used up. Tell the player; killing monsters, mining coal or ores and smelting bring experience");
+                    }
+                    boolean whole = out.getDamageValue() == 0;
+                    int used = menu.getSlot(1).getItem().getCount();
+                    String what = Tools.describe(out);
+                    Acts.click(2, 0, ContainerInput.QUICK_MOVE);
+                    boolean done = menu.getSlot(0).getItem().isEmpty();
+                    Acts.me().closeContainer();
+                    return done
+                            ? done("ok: repaired: " + what + "; it cost " + cost + " levels and " + used + " " + material
+                                    + (whole ? "; it is like new" : "") + ". You have "
+                                    + Acts.me().experienceLevel + " levels left")
+                            : fail("the anvil did not give the " + item + " back; it is in your bag as it was");
+                }
+                return fail("nothing was repaired");
+            }
+
+            @Override
+            public void cancel() {
+                super.cancel();
+                Acts.me().closeContainer();
+            }
+
+            @Override
+            public String progress() {
+                return "repairing " + (item.isEmpty() ? name : item);
+            }
+        };
+    }
+
+    /** Does this kind of furnace take it? */
+    private static boolean oven(BlockState s, String in, String out) {
+        return switch (Things.id(s)) {
+            case "furnace" -> true;
+            case "blast_furnace" -> in.matches("raw_(iron|gold|copper)|.*_ore|ancient_debris");
+            case "smoker" -> Recipes.stack(out).has(net.minecraft.core.component.DataComponents.FOOD);
+            default -> false;
+        };
+    }
+
     /** Smelts in a furnace nearby, or in one it brings along. */
     static Job smelt(String item, int count) {
         return new Job.Script() {
             private int step, got, waited;
             private String in, fuel;
             private BlockPos furnace;
+            private List<BlockPos> ovens;
             private boolean own;
             private Recipes.Way way;
 
@@ -348,9 +547,8 @@ final class Works {
                         if (fuel == null) {
                             return fail("no fuel in the bag (coal, charcoal, wood)");
                         }
-                        furnace = find(s -> Things.id(s).equals("furnace"), 24, 1).stream()
-                                .findFirst()
-                                .orElse(null);
+                        ovens = new ArrayList<>(find(s -> oven(s, in, item), 32, 12));
+                        furnace = ovens.isEmpty() ? null : ovens.removeFirst();
                         step = furnace == null ? 10 : 1;
                         return furnace == null ? setDown("furnace") : Job.pause(1);
                     }
@@ -376,6 +574,11 @@ final class Works {
                         if (!there.isEmpty() && !Things.id(there).equals(in)
                                 || !out.isEmpty() && !Things.id(out).equals(item)) {
                             Acts.me().closeContainer();
+                            if (!ovens.isEmpty()) {
+                                furnace = ovens.removeFirst();
+                                step = 1;
+                                return Job.pause(1);
+                            }
                             return fail("somebody else is using the furnace at " + Things.at(furnace));
                         }
                         put(menu, 0, in, Math.min(64, Math.min(count, Acts.have(in))));
@@ -459,7 +662,126 @@ final class Works {
     }
 
     /** Digs up blocks of a kind and collects what falls out. */
-    static Job mine(String name, int count, int patience) {
+    /** Makes sure that this block will drop something: with a tool from the bag, or with a new one. */
+    static Job ready(BlockPos p) {
+        BlockState s = Route.state(Acts.level(), p);
+        return s.isAir() || Acts.canHarvest(s) || Guard.refuses(Acts.level(), p) != null ? Job.pause(0) : tool(s, false);
+    }
+
+    /** Can it be crafted from the bag alone? The names of all wood count as planks. */
+    private static boolean affords(String tool) {
+        int planks = 0, sticks = Acts.have("stick");
+        for (var e : bag().entrySet()) {
+            planks += e.getKey().endsWith("_planks")
+                    ? e.getValue()
+                    : e.getKey().matches(".*_(log|wood|stem|hyphae)") ? 4 * e.getValue() : 0;
+        }
+        boolean table = Acts.have("crafting_table") > 0
+                || !find(s -> Things.id(s).equals("crafting_table"), 24, 1).isEmpty();
+        int head = tool.endsWith("_shovel") ? 1 : tool.matches(".*_(hoe|sword)") ? 2 : 3;
+        int wood = (sticks >= 2 ? 0 : 2) + (table ? 0 : 4) + (tool.startsWith("wooden") ? head : 0);
+        return planks >= wood
+                && (tool.startsWith("wooden")
+                        || tool.startsWith("stone") && Acts.have("cobblestone") >= head
+                        || tool.startsWith("iron") && Acts.have("iron_ingot") >= head);
+    }
+
+    /** Makes a tool with which this block drops something; it asks for the simple material first, and never empties chests. */
+    private static Job tool(BlockState s, boolean search) {
+        String least = Acts.toolFor(s), kind = least.substring(least.indexOf('_') + 1);
+        if (Settings.now.level > 1 || least.isEmpty() || least.equals("shears")) {
+            return Tools.now(Job.FAILED + Acts.lacks(s));
+        }
+        for (String m : List.of("stone_", "iron_", "wooden_")) {
+            if (Recipes.stack(m + kind).isCorrectToolForDrops(s) && affords(m + kind)) {
+                return new Get(m + kind, Acts.have(m + kind) + 1, Set.of(), true);
+            }
+        }
+        return search && least.matches("(wooden|stone)_.*")
+                ? new Get(least, Acts.have(least) + 1, Set.of(), true)
+                : Tools.now(Job.FAILED + Acts.lacks(s));
+    }
+
+    /** Before a big job: will the tools last? Null if so, otherwise what is missing and where there is some. */
+    static String unprepared(String name, int count) {
+        String n = Things.clean(name);
+        BlockState s = named(name).test(net.minecraft.world.level.block.Blocks.OAK_LOG.defaultBlockState())
+                ? net.minecraft.world.level.block.Blocks.OAK_LOG.defaultBlockState()
+                : BuiltInRegistries.BLOCK
+                        .getValue(Identifier.withDefaultNamespace(n))
+                        .defaultBlockState();
+        if (count < 32 || s.isAir() || s.getDestroySpeed(Acts.level(), here()) < 1) {
+            return null;
+        }
+        int uses = 0;
+        List<String> tools = new ArrayList<>();
+        for (int i = 0; i < 36; i++) {
+            ItemStack t = Acts.me().getInventory().getItem(i);
+            if (!t.isEmpty()
+                    && t.isDamageableItem()
+                    && t.getDestroySpeed(s) > 1.5F
+                    && (!s.requiresCorrectToolForDrops() || t.isCorrectToolForDrops(s))) {
+                int left = Math.max(0, t.getMaxDamage() - t.getDamageValue() - 2);
+                uses += left;
+                tools.add(Things.id(t) + " (" + left + " uses left)");
+            }
+        }
+        String kind = List.of("pickaxe", "axe", "shovel").stream()
+                .filter(k -> Recipes.stack("stone_" + k).getDestroySpeed(s) > 1.5F)
+                .findFirst()
+                .orElse("");
+        if (kind.isEmpty()) {
+            return null;
+        }
+        for (String m : List.of("iron_", "stone_", "wooden_")) {
+            ItemStack t = Recipes.stack(m + kind);
+            if (uses < count && affords(m + kind) && (!s.requiresCorrectToolForDrops() || t.isCorrectToolForDrops(s))) {
+                uses += t.getMaxDamage() - 2; // that one is made on the way
+            }
+        }
+        if (uses >= count) {
+            return null;
+        }
+        Map<String, Integer> near = new HashMap<>();
+        Chests.with(i -> i.matches(".*_" + kind + "|iron_ingot|cobblestone|stick|.*_planks|.*_log"))
+                .forEach(c -> {
+                    if (Chests.seen(c.getKey()) != null) {
+                        Chests.seen(c.getKey()).items.forEach((i, k) -> {
+                            if (i.matches(".*_" + kind + "|iron_ingot|cobblestone|stick|.*_planks|.*_log")) {
+                                near.merge(i, k, Integer::sum);
+                            }
+                        });
+                    }
+                });
+        return "not started, because your tools will not last: " + count + " " + n + " take about " + count + " uses, and you have "
+                + (tools.isEmpty() ? "no " + kind : String.join(", ", tools))
+                + ". Prepare first: get more of them (" + kind + "), or carry material for spares (sticks with cobblestone or iron_ingot), which I then craft on the way. In known chests: "
+                + (near.isEmpty() ? "nothing for it" : Things.list(near))
+                + ". If that is impossible, call it again with unprepared=true";
+    }
+
+    /** A tool that would only make it quicker, if the material for it is at hand; else null. */
+    private static Job quicker(BlockState s) {
+        if (s.getDestroySpeed(Acts.level(), here()) < 0.4
+                || Acts.slot(t -> t.getDestroySpeed(s) > 1.5F
+                                && (!t.isDamageableItem() || t.getMaxDamage() - t.getDamageValue() >= 3))
+                        >= 0) {
+            return null;
+        }
+        for (String kind : List.of("axe", "shovel", "pickaxe")) {
+            if (Recipes.stack("stone_" + kind).getDestroySpeed(s) > 1.5F) {
+                for (String m : List.of("stone_", "iron_", "wooden_")) {
+                    if (affords(m + kind)) {
+                        return new Get(m + kind, Acts.have(m + kind) + 1, Set.of(), true);
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    /** equips: makes the tools it needs by itself. */
+    static Job mine(String name, int count, int patience, boolean equips) {
         Predicate<BlockState> what = named(name);
         return new Job.Script() {
             private final Map<String, Integer> before = bag();
@@ -473,7 +795,8 @@ final class Works {
             private BlockPos at;
             private String why = "";
             private final Set<BlockPos> bad = new HashSet<>();
-            private int step;
+            private int step, tools;
+            private int thought;
 
             /** Collecting costs time, so several blocks are dug first. */
             private Job collect() {
@@ -487,6 +810,12 @@ final class Works {
 
             @Override
             Job next() {
+                if (step == 3) { // a new tool?
+                    step = 0;
+                    if (!Job.ok(last)) {
+                        return fail((dug > 0 ? "dug " + dug + " of " + count + "; " : "") + last.replace(FAILED, ""));
+                    }
+                }
                 if (step == 1) { // arrived?
                     if (!Job.ok(last)) {
                         BlockPos lost = at;
@@ -520,6 +849,7 @@ final class Works {
                                     .map(BlockPos::immutable)
                                     .filter(p -> !bad.contains(p)
                                             && what.test(Acts.level().getBlockState(p))
+                                            && Acts.canHarvest(Acts.level().getBlockState(p))
                                             && Acts.sight(p) != null
                                             && Guard.refuses(Acts.level(), p) == null)
                                     .findFirst()
@@ -556,8 +886,23 @@ final class Works {
                     }
                     String r = Guard.refuses(Acts.level(), p);
                     if (r == null) {
-                        if (!Acts.canHarvest(Acts.level().getBlockState(p))) {
-                            return fail("the tool for " + name + " is missing" + (dug > 0 ? "; dug " + dug : ""));
+                        BlockState s = Acts.level().getBlockState(p);
+                        if (!Acts.canHarvest(s)) {
+                            if (loose > 0) {
+                                return collect();
+                            }
+                            if (!equips || tools++ > 8) {
+                                return fail((dug > 0 ? "dug " + dug + " of " + count + "; " : "") + Acts.lacks(s));
+                            }
+                            step = 3;
+                            return tool(s, true);
+                        }
+                        if (equips && count - dug >= 12 && dug >= thought) {
+                            thought = dug + 8; // after some blocks there may be material for it
+                            Job better = quicker(s);
+                            if (better != null) {
+                                return better; // and without it, it simply takes longer
+                            }
                         }
                         at = p;
                         break;
@@ -598,7 +943,7 @@ final class Works {
     }
 
     /** Takes everything out of a box, from the top down. */
-    static Job clear(BoundingBox box, String name) {
+    static Job clear(BoundingBox box, String name, boolean byHand) {
         Map<String, Integer> before = bag();
         Predicate<BlockState> what = name.isEmpty() ? s -> true : named(name);
         List<BlockPos> todo = new ArrayList<>();
@@ -615,7 +960,8 @@ final class Works {
             private int step, dug, loose;
             private BlockPos at;
             private final Map<String, Integer> kept = new HashMap<>();
-            private boolean bare;
+            private boolean bare, noTool;
+            private int tools;
 
             private void keep(String why) {
                 kept.merge(why.replace(FAILED, "").replaceAll(" at -?\\d+ -?\\d+ -?\\d+", ""), 1, Integer::sum);
@@ -628,11 +974,17 @@ final class Works {
                 if (all == 0) {
                     return fail("there is nothing to dig, or the box is bigger than 4096 blocks");
                 }
+                if (step == 3) {
+                    step = 0;
+                    noTool |= !Job.ok(last);
+                }
                 if (step == 1) {
                     if (Job.ok(last)) {
                         step = 2;
                         bare |= !Acts.canHarvest(Acts.level().getBlockState(at));
-                        return new Acts.Dig(at, false);
+                        Acts.Dig d = new Acts.Dig(at, false);
+                        d.bare = byHand;
+                        return d;
                     }
                     keep(last);
                 }
@@ -679,6 +1031,19 @@ final class Works {
                     keep(no);
                     return Job.pause(0);
                 }
+                BlockState s = Acts.level().getBlockState(at);
+                if (!byHand && !Acts.canHarvest(s)) {
+                    if (loose > 0) {
+                        loose = 0;
+                        return Acts.gather(6);
+                    }
+                    if (noTool || tools++ > 8) {
+                        keep(Acts.lacks(s));
+                        return Job.pause(0);
+                    }
+                    step = 3;
+                    return tool(s, true);
+                }
                 step = 1;
                 return Acts.reach(at, true);
             }
@@ -686,6 +1051,27 @@ final class Works {
             @Override
             public String progress() {
                 return "clearing, " + dug + "/" + all;
+            }
+        };
+    }
+
+    /** Digs on until ore comes into view that was not there before. */
+    private static Job watching(Job way, Predicate<BlockState> what, Set<BlockPos> known) {
+        return new Job() {
+            private int time;
+
+            @Override
+            public String tick() {
+                if (++time % 10 == 0 && !known.containsAll(find(what, 16, 50))) {
+                    way.cancel();
+                    return "ok: ore in sight";
+                }
+                return way.tick();
+            }
+
+            @Override
+            public void cancel() {
+                way.cancel();
             }
         };
     }
@@ -701,12 +1087,17 @@ final class Works {
                                 ? 0
                                 : o.contains("iron") ? 16 : o.contains("coal") ? 60 : o.contains("copper") ? 48 : 20;
         Direction way = Direction.Plane.HORIZONTAL.getRandomDirection(Acts.me().getRandom());
+        Predicate<BlockState> what = named(ore);
+        Set<BlockPos> known = new HashSet<>(find(what, 48, 4000));
         return new Job.Script() {
             private int step;
 
             @Override
             Job next() {
                 BlockPos me = here();
+                if (last.equals("ok: ore in sight")) {
+                    return done("ok");
+                }
                 if (step == 0) {
                     step = 1;
                     if (Guard.place(Acts.level(), me) != null) {
@@ -715,14 +1106,26 @@ final class Works {
                     if (!Acts.canHarvest(net.minecraft.world.level.block.Blocks.STONE.defaultBlockState())) {
                         return fail("a pickaxe is missing");
                     }
-                    return new Acts.Walk(
-                            p -> p.getY() <= depth, p -> Math.max(0, p.getY() - depth) * 3.0, true, "height " + depth);
+                    return watching(
+                            new Acts.Walk(
+                                    p -> p.getY() <= depth,
+                                    p -> Math.max(0, p.getY() - depth) * 3.0,
+                                    true,
+                                    "height " + depth),
+                            what,
+                            known);
                 }
                 if (step == 1) {
                     step = 2;
                     BlockPos to = me.relative(way, 24);
-                    return new Acts.Walk(
-                            p -> p.closerThan(to, 3), p -> Acts.Walk.flat(p, to) * 3, true, "the end of the corridor");
+                    return watching(
+                            new Acts.Walk(
+                                    p -> p.closerThan(to, 3),
+                                    p -> Acts.Walk.flat(p, to) * 3,
+                                    true,
+                                    "the end of the corridor"),
+                            what,
+                            known);
                 }
                 return done("ok");
             }
@@ -779,7 +1182,7 @@ final class Works {
                 }
                 step++;
                 if (step == 1) {
-                    return Acts.Walk.near(spot, 3, false);
+                    return Acts.Walk.near(spot, 3, false).anyhow();
                 }
                 if (step
                         == 2) { // also when the last steps were not possible: things roll away or can be collected from
@@ -874,7 +1277,17 @@ final class Works {
         private BlockPos open;
         private String why = "";
 
+        /** Only from the bag and from nature, not out of chests. */
+        private final boolean own;
+        /** Only from the bag and known chests: no digging or crafting. */
+        boolean stored;
+
         Get(String item, int count, Set<String> above) {
+            this(item, count, above, false);
+        }
+
+        Get(String item, int count, Set<String> above, boolean own) {
+            this.own = own;
             this.item = item;
             this.count = count;
             this.above = above;
@@ -883,7 +1296,7 @@ final class Works {
         private Job sub(String what, int n) {
             Set<String> path = new HashSet<>(above);
             path.add(item);
-            return new Get(what, n, path);
+            return new Get(what, n, path, own);
         }
 
         private int have() {
@@ -894,10 +1307,14 @@ final class Works {
         Job next() {
             if (open != null) {
                 if (Job.ok(last)) {
+                    Acts.handTime();
                     int n = Acts.shift(s -> Things.id(s).equals(item), count - have(), true);
                     Chests.note(open);
                     Acts.me().closeContainer();
                     Companion.log("took " + n + " " + item + " from the chest at " + Things.at(open));
+                    chests.add(open);
+                    open = null;
+                    return Job.pause(Acts.handTime());
                 }
                 chests.add(open);
                 open = null;
@@ -915,13 +1332,16 @@ final class Works {
             if (rounds++ > 30 || problems > 2) {
                 return fail("have " + have() + " of " + count + " " + item + "; " + why);
             }
-            for (var c : Chests.with(item::equals)) {
+            for (var c : own ? List.<Map.Entry<BlockPos, Integer>>of() : Chests.with(item::equals)) {
                 if (!chests.contains(c.getKey())
                         && c.getKey().closerThan(here(), 120)
                         && Chests.isChest(Route.state(Acts.level(), c.getKey()))) {
                     open = c.getKey();
                     return Acts.open(open);
                 }
+            }
+            if (stored) {
+                return fail("have " + have() + " of " + count + " " + item + ", and no more in known chests");
             }
             Map<String, Integer> bag = bag();
             Map<String, Integer> stock =
@@ -967,7 +1387,8 @@ final class Works {
                                         missing
                                                 * (item.equals("flint") ? 8 : item.equals("wheat_seeds") ? 6 : 1)
                                                 / each)),
-                        5);
+                        5,
+                        false);
             }
             Recipes.Way way = byHand <= byOven ? hand : oven;
             Map<String, Integer> need = Recipes.needs(way, way.furnace() ? missing : Math.min(missing, 64), stock);
@@ -987,7 +1408,7 @@ final class Works {
 
         private Map<String, Integer> stock(Map<String, Integer> bag) {
             Map<String, Integer> all = new HashMap<>(bag);
-            for (var c : Chests.with(i -> !i.equals(item))) {
+            for (var c : own ? List.<Map.Entry<BlockPos, Integer>>of() : Chests.with(i -> !i.equals(item))) {
                 if (c.getKey().closerThan(here(), 120) && Chests.seen(c.getKey()) != null) {
                     Chests.seen(c.getKey()).items.forEach((i, n) -> all.merge(i, n, Integer::sum));
                 }
@@ -1025,6 +1446,7 @@ final class Works {
         return new Job() {
             private int time;
             private Acts.Walk walk;
+            private int lost;
             private BlockPos aimed;
 
             @Override
@@ -1043,15 +1465,26 @@ final class Works {
                     Acts.face(p.getEyePosition());
                     return null;
                 }
-                if (walk == null || aimed.distSqr(p.blockPosition()) > 9) {
+                if (walk == null || aimed.distSqr(p.blockPosition()) > (walk.busy() ? 100 : 9)) {
                     if (walk != null) {
                         walk.cancel();
                     }
                     aimed = p.blockPosition();
                     walk = Acts.Walk.near(aimed, 2.5, false);
+                    walk.adapts = p.onGround() && !p.getAbilities().flying; // not up into the air after somebody who flies
                 }
-                if (walk.tick() != null) {
+                String r = walk.tick();
+                if (r != null) {
                     walk = null;
+                    lost = Job.ok(r) ? 0 : lost + 1;
+                    if (lost >= 2 && p.distanceTo(Acts.me()) > 6 && p.onGround()) {
+                        lost = 0;
+                        Multa.cur.brain.event(
+                                "You follow or guard " + name + ", who is at " + Things.at(p.blockPosition())
+                                        + ", but there is no way for you any more. Get yourself out with the map: dig or place single blocks, then the order goes on by itself. If only protected blocks are in the way, ask whether you may dig them.\n"
+                                        + Tools.map(),
+                                name + ", I cannot get to you from here (" + Things.at(here()) + "). Something that I may not dig is in the way.");
+                    }
                 }
                 return null;
             }
@@ -1084,10 +1517,10 @@ final class Works {
                 if (step++ == 0) {
                     return Acts.have(what) == 0
                             ? fail("nothing like that in the bag")
-                            : Acts.Walk.near(p.blockPosition(), 2.5, false);
+                            : Acts.Walk.near(p.blockPosition(), 2.5, false).anyhow();
                 }
                 if (p.distanceTo(Acts.me()) > 5 && step < 8) {
-                    return Acts.Walk.near(p.blockPosition(), 2.5, false);
+                    return Acts.Walk.near(p.blockPosition(), 2.5, false).anyhow();
                 }
                 if (p.distanceTo(Acts.me()) > 5) {
                     return fail("could not catch up with " + name);
@@ -1125,8 +1558,148 @@ final class Works {
                 || s.getBlock() instanceof NetherWartBlock && s.getValue(NetherWartBlock.AGE) == 3;
     }
 
+    /** Is there something to harvest here that grows again by itself? */
+    static boolean ready(BlockPos p, BlockState s) {
+        String id = Things.id(s);
+        return switch (id) {
+            case "sugar_cane", "cactus", "bamboo" -> // the second block from the ground; what is above falls with it
+                Things.id(Route.state(Acts.level(), p.below())).equals(id)
+                        && !Things.id(Route.state(Acts.level(), p.below(2))).equals(id);
+            case "pumpkin", "melon" -> // only the fruit of a stem
+                Direction.Plane.HORIZONTAL.stream().anyMatch(d -> {
+                    BlockState stem = Route.state(Acts.level(), p.relative(d));
+                    return Things.id(stem).equals("attached_" + id + "_stem")
+                            && stem.getValue(BlockStateProperties.HORIZONTAL_FACING) == d.getOpposite();
+                });
+            case "sweet_berry_bush" -> s.getValue(BlockStateProperties.AGE_3) >= 2;
+            case "cocoa" -> s.getValue(BlockStateProperties.AGE_2) == 2;
+            case "cave_vines", "cave_vines_plant" -> s.getValue(BlockStateProperties.BERRIES);
+            default -> ripe(s);
+        };
+    }
+
+    /** Plants that are cut or picked instead of right-clicked. */
+    private static final Set<String> CUT = Set.of("sugar_cane", "cactus", "bamboo", "pumpkin", "melon");
+
+    /** What people call a crop, as the beginning of the block's name. */
+    private static String plant(String crop) {
+        return switch (crop.replaceAll("s$", "")) {
+            case "", "all", "everything", "crop" -> "";
+            case "sugarcane", "cane", "sugar_cane", "reed" -> "sugar_cane";
+            case "cacti", "cactu", "cactuse" -> "cactus";
+            case "berrie", "berry", "sweet_berrie", "sweet_berry" -> "sweet_berry_bush";
+            case "glow_berrie", "glow_berry" -> "cave_vines";
+            case "cocoa_bean", "cocoa" -> "cocoa";
+            case "watermelon" -> "melon";
+            default -> crop.replaceAll("(es|s)$", "");
+        };
+    }
+
+    /** Could this plant live there, as things are now? */
+    private static boolean lives(String item, BlockPos p) {
+        return Recipes.stack(item).getItem() instanceof BlockItem b
+                && Route.state(Acts.level(), p).isAir()
+                && !Things.id(Route.state(Acts.level(), p.below())).equals(item)
+                && b.getBlock().defaultBlockState().canSurvive(Acts.level(), p)
+                && !(item.endsWith("_sapling")
+                        && BlockPos.betweenClosedStream(p.offset(-2, 0, -2), p.offset(2, 1, 2))
+                                .anyMatch(q -> !Acts.level().getBlockState(q).canBeReplaced()));
+    }
+
+    /** All free places for a plant around it, nearest first. */
+    static List<BlockPos> room(String item, int radius) {
+        BlockPos me = here();
+        List<BlockPos> out = new ArrayList<>();
+        for (BlockPos p : BlockPos.betweenClosed(me.offset(-radius, -6, -radius), me.offset(radius, 6, radius))) {
+            if (Route.state(Acts.level(), p).isAir()
+                    && !Route.state(Acts.level(), p.below()).isAir()
+                    && lives(item, p)) {
+                out.add(p.immutable());
+            }
+        }
+        out.sort(Comparator.comparingDouble(p -> p.distSqr(me)));
+        return out;
+    }
+
+    /** Sets plants or seeds wherever they can live, and goes on from there, for example along a shore, until all are set. */
+    static Job plant(String item, int count, int radius) {
+        return new Job.Script() {
+            private List<BlockPos> spots;
+            private final Set<BlockPos> bad = new HashSet<>();
+            private BlockPos at;
+            private int set, fresh, lost;
+
+            private String rest() {
+                long left = room(item, radius).stream().filter(p -> !bad.contains(p)).count();
+                return "; " + (left == 0 ? "no" : "" + left) + " more free places within " + radius + " blocks"
+                        + (bad.isEmpty() ? "" : ", and " + bad.size() + " that I cannot reach") + "; " + Acts.have(item)
+                        + " left in the bag";
+            }
+
+            @Override
+            Job next() {
+                if (at != null) {
+                    BlockPos p = at;
+                    at = null;
+                    if (Job.ok(last) && lives(item, p) && Job.ok(Acts.place(p, s -> Things.id(s).equals(item)))) {
+                        set++;
+                        fresh++;
+                        lost = 0;
+                        return Job.pause(4);
+                    }
+                    bad.add(p);
+                    lost++;
+                }
+                if (set == 0 && Acts.have(item) == 0) {
+                    return fail("no " + item + " in the bag");
+                }
+                if (set >= count || Acts.have(item) == 0 || lost > 15) {
+                    return set > 0 ? done("ok: planted " + set + " " + item + rest()) : fail("could not reach any place for " + item + rest());
+                }
+                if (spots == null) {
+                    spots = new ArrayList<>(room(item, radius));
+                    spots.removeIf(bad::contains);
+                    fresh = 0;
+                }
+                BlockPos me = here();
+                BlockPos p = spots.stream()
+                        .min(Comparator.comparingDouble(q -> q.distSqr(me)))
+                        .orElse(null);
+                if (p == null) {
+                    if (fresh > 0) { // it has moved on meanwhile, so look around again
+                        spots = null;
+                        return Job.pause(1);
+                    }
+                    return set > 0
+                            ? done("ok: planted " + set + " " + item + rest())
+                            : fail("there is no place within " + radius + " blocks where " + item
+                                    + " can live and that I can reach"
+                                    + (item.equals("sugar_cane")
+                                            ? "; it needs grass, dirt or sand with water directly beside that block"
+                                            : ""));
+                }
+                spots.remove(p);
+                if (!lives(item, p)) {
+                    return Job.pause(0);
+                }
+                at = p;
+                return new Acts.Walk(
+                        q -> q.distSqr(p) <= 12 && !q.equals(p) && !q.above().equals(p) && Acts.placeable(p, q),
+                        q -> Acts.Walk.flat(q, p),
+                        false,
+                        Things.at(p));
+            }
+
+            @Override
+            public String progress() {
+                return "planting " + item + ", " + set + "/" + count;
+            }
+        };
+    }
+
     /** Harvests ripe crops with a right click, which leaves the plant in the ground; elsewhere it digs and plants again. */
-    static Job farm(String crop, int radius) {
+    static Job farm(String wish, int radius) {
+        String crop = plant(wish);
         return new Job.Script() {
             private final Set<BlockPos> bad = new HashSet<>();
             private BlockPos at;
@@ -1138,8 +1711,8 @@ final class Works {
                 switch (step) {
                     case 1 -> {
                         if (!Job.ok(last)) {
-                            find(Works::ripe, radius, 2000).stream()
-                                    .filter(p -> p.closerThan(at, 5))
+                            find(s -> true, 6, 100000).stream()
+                                    .filter(p -> p.closerThan(at, 5) && ready(p, Acts.level().getBlockState(p)))
                                     .forEach(bad::add);
                             why = last;
                             step = 0;
@@ -1151,13 +1724,19 @@ final class Works {
                         }
                         lost = 0;
                         String kind = Things.id(Acts.level().getBlockState(at));
+                        if (CUT.contains(kind)) {
+                            step = 5;
+                            return Guard.harvest(at, new Acts.Dig(at, false));
+                        }
                         seed = kind.equals("wheat")
                                 ? "wheat_seeds"
                                 : kind.equals("carrots")
                                         ? "carrot"
                                         : kind.equals("potatoes")
                                                 ? "potato"
-                                                : kind.equals("beetroots") ? "beetroot_seeds" : kind;
+                                                : kind.equals("beetroots")
+                                                        ? "beetroot_seeds"
+                                                        : kind.equals("cocoa") ? "cocoa_beans" : kind;
                         Acts.hold(s -> !(s.getItem() instanceof BlockItem)
                                 && !Things.id(s).equals("bone_meal"));
                         Guard.harvesting = true;
@@ -1170,13 +1749,28 @@ final class Works {
                         return Job.pause(3);
                     }
                     case 2 -> {
-                        if (!ripe(Acts.level().getBlockState(at))) {
+                        if (!ready(at, Acts.level().getBlockState(at))) {
                             done++;
                             step = 0;
-                            return done % 8 == 0 ? Acts.gather(5) : Job.pause(1);
+                            return done % 8 == 0 ? Acts.gather(6) : Job.pause(1);
+                        }
+                        if (Things.id(Acts.level().getBlockState(at)).matches("sweet_berry_bush|cave_vines.*")) {
+                            step = 0;
+                            bad.add(at); // never dug up: only the berries are taken
+                            return Job.pause(1);
                         }
                         step = 3;
-                        return new Acts.Dig(at, false);
+                        return Guard.harvest(at, new Acts.Dig(at, false));
+                    }
+                    case 5 -> {
+                        step = 0;
+                        if (!Job.ok(last)) {
+                            bad.add(at);
+                            why = last;
+                            return Job.pause(1);
+                        }
+                        done++;
+                        return done % 8 == 0 ? Acts.gather(6) : Job.pause(1);
                     }
                     case 3 -> {
                         step = 0;
@@ -1187,7 +1781,7 @@ final class Works {
                         }
                         done++;
                         step = 4;
-                        return Acts.have(seed) > 0 ? Job.pause(1) : Acts.gather(3);
+                        return Acts.have(seed) > 0 ? Job.pause(1) : Acts.gather(6);
                     }
                     case 4 -> {
                         Acts.place(at, s -> Things.id(s).equals(seed));
@@ -1196,14 +1790,13 @@ final class Works {
                     }
                     default -> {
                         at = find(
-                                        s -> ripe(s)
-                                                && (crop.isEmpty()
-                                                        || crop.equals("all")
-                                                        || Things.id(s).startsWith(crop.replaceAll("(es|s)$", ""))),
+                                        s -> (ripe(s) || CUT.contains(Things.id(s))
+                                                        || Things.id(s).matches("sweet_berry_bush|cocoa|cave_vines.*"))
+                                                && Things.id(s).startsWith(crop),
                                         radius,
-                                        2000)
+                                        5000)
                                 .stream()
-                                .filter(p -> !bad.contains(p))
+                                .filter(p -> !bad.contains(p) && ready(p, Acts.level().getBlockState(p)))
                                 .findFirst()
                                 .orElse(null);
                         if (at == null) {
@@ -1212,10 +1805,10 @@ final class Works {
                                 return Acts.gather(8);
                             }
                             return done > 0
-                                    ? done("ok: harvested " + done + " plants, all planted again")
+                                    ? done("ok: harvested " + done + " plants; they grow again")
                                     : fail(
                                             bad.isEmpty()
-                                                    ? "nothing ripe within " + radius + " blocks"
+                                                    ? "nothing ripe" + (crop.isEmpty() ? "" : " of " + crop) + " within " + radius + " blocks"
                                                     : "there are ripe crops, for example at "
                                                             + Things.at(bad.iterator()
                                                                     .next()) + ", but I cannot get to them: "
@@ -1246,7 +1839,7 @@ final class Works {
                 if (at != null) {
                     Animal a = at;
                     at = null;
-                    if (Job.ok(last) && a.isAlive() && a.canFallInLove() && Acts.hold(a::isFood)) {
+                    if (Job.ok(last) && Acts.touches(a) && a.canFallInLove() && Acts.hold(a::isFood)) {
                         Acts.face(a.getBoundingBox().getCenter());
                         Acts.me()
                                 .interactOn(
@@ -1281,7 +1874,7 @@ final class Works {
                 if (Acts.slot(at::isFood) < 0) {
                     return fail("no food for " + kind + " in the bag");
                 }
-                return Acts.Walk.near(at.blockPosition(), 2, false);
+                return Acts.Walk.to(at);
             }
         };
     }
@@ -1289,7 +1882,7 @@ final class Works {
     static Job fish(int count) {
         return new Job.Script() {
             private int caught, time;
-            private boolean out;
+            private boolean out, bites;
 
             @Override
             Job next() {
@@ -1348,6 +1941,11 @@ final class Works {
                     return Job.pause(30);
                 }
                 if (((FishingHookAccess) hook).multa$nibble() > 0) {
+                    if (!bites) {
+                        bites = true;
+                        return Job.pause(5);
+                    }
+                    bites = false;
                     cast();
                     caught++;
                     out = false;
@@ -1377,12 +1975,17 @@ final class Works {
     static Job trade(String item, int times) {
         return new Job.Script() {
             private LivingEntity at;
+            private int tries, away;
+            private String sold;
             private boolean asked;
             private final Set<Integer> bad = new HashSet<>();
             private final List<String> offers = new ArrayList<>();
 
             @Override
             Job next() {
+                if (sold != null) {
+                    return done(sold);
+                }
                 if (at == null) {
                     at = Stream.concat(near("villager", 32).stream(), near("wandering_trader", 32).stream())
                             .filter(e -> !bad.contains(e.getId()) && !e.isBaby())
@@ -1390,15 +1993,26 @@ final class Works {
                             .orElse(null);
                     if (at == null) {
                         return offers.isEmpty()
-                                ? fail("no trader within 32 blocks")
+                                ? fail(away > 0 ? "I cannot get to the traders here" : "no trader within 32 blocks")
                                 : item.isEmpty()
                                         ? done("ok: " + String.join(" | ", offers))
                                         : fail("nobody sells " + item + ". Offers: " + String.join(" | ", offers));
                     }
-                    return Acts.Walk.near(at.blockPosition(), 2.2, false);
+                    return Acts.Walk.to(at);
+                }
+                if (!asked && !Acts.touches(at)) { // it walked on, or there is a wall between
+                    if (tries++ < 3) {
+                        return Acts.Walk.to(at);
+                    }
+                    tries = 0;
+                    bad.add(at.getId());
+                    at = null;
+                    away++;
+                    return Job.pause(1);
                 }
                 if (!asked) {
                     asked = true;
+                    tries = 0;
                     Acts.hold(s ->
                             !Things.id(s).equals("name_tag") && !Things.id(s).endsWith("spawn_egg"));
                     Acts.face(at.getEyePosition());
@@ -1416,6 +2030,7 @@ final class Works {
                     return Job.pause(1);
                 }
                 int bought = 0;
+                Acts.handTime();
                 for (int i = 0; i < menu.getOffers().size(); i++) {
                     MerchantOffer o = menu.getOffers().get(i);
                     String text = o.getCostA().getCount() + " " + Things.id(o.getCostA())
@@ -1439,7 +2054,11 @@ final class Works {
                     }
                 }
                 Acts.me().closeContainer();
-                return bought > 0 ? done("ok: traded; now have " + Acts.have(item) + " " + item) : Job.pause(5);
+                if (bought > 0) {
+                    sold = "ok: traded; now have " + Acts.have(item) + " " + item;
+                    return Job.pause(Acts.handTime());
+                }
+                return Job.pause(5);
             }
 
             @Override
@@ -1567,6 +2186,13 @@ final class Works {
                 plan.sort(Comparator.comparingInt(BlockPos::getY));
                 at = tries == 0 ? plan.removeFirst() : plan.remove(Math.min(tries, plan.size() - 1));
                 BlockPos p = at;
+                if (tries > 0 && why.contains("something is in the way")) { // from another side it can be seen
+                    return new Acts.Walk(
+                            q -> q.distSqr(p) <= 16 && !q.equals(p) && !q.above().equals(p) && Acts.placeable(p, q),
+                            q -> Acts.Walk.flat(q, p),
+                            false,
+                            "a spot from where " + Things.at(p) + " can be reached");
+                }
                 return Acts.me().isWithinBlockInteractionRange(p, -0.3)
                         ? Job.pause(0)
                         : new Acts.Walk(
@@ -1655,7 +2281,7 @@ final class Works {
                         rest = Job.ok(r) ? 0 : 60;
                     }
                 } else if (rest-- <= 0 && !here().closerThan(spot, 4)) {
-                    walk = Acts.Walk.near(spot, 3, false);
+                    walk = Acts.Walk.near(spot, 3, false).anyhow();
                 }
                 return null;
             }
@@ -1689,6 +2315,175 @@ final class Works {
 
     static LivingEntity hostile(double radius) {
         return hostile(radius, e -> true);
+    }
+
+    /** The same job without an end: waits for new work, defends itself, comes back to its spot. */
+    static Job repeat(String tool, JsonObject args, BlockPos spot, BlockPos chest) {
+        Map<String, Integer> own = bag();
+        return new Job() {
+            private Job child;
+            /** walk, work or store */
+            private String part = "";
+
+            private Acts.Fight fight;
+            private LivingEntity foe, skip;
+            private int time, skipped, pause, rounds, troubles, kills;
+            private String state = "", told = "";
+            private int toldAt = -99999;
+
+            private Map<String, Integer> gained() {
+                Map<String, Integer> now = bag();
+                own.forEach((i, n) -> now.computeIfPresent(i, (k, m) -> m > n ? m - n : null));
+                return now;
+            }
+
+            private void tell(String why) {
+                if (!why.equals(told) || time - toldAt > 12000) { // the same trouble only every ten minutes
+                    told = why;
+                    toldAt = time;
+                    Talk.say("I cannot go on with " + tool + " right now: " + Tools.cut(why, 200) + ". I will keep trying until you tell me to stop.");
+                }
+            }
+
+            private Job store() {
+                Map<String, Integer> got = gained();
+                BlockPos to = chest;
+                if (to == null) {
+                    to = Chests.with(got::containsKey).stream()
+                            .map(Map.Entry::getKey)
+                            .filter(p -> p.closerThan(spot, 48))
+                            .findFirst()
+                            .orElse(null);
+                }
+                if (to == null) {
+                    to = Chests.around(spot, 24).stream().findFirst().orElse(null);
+                }
+                if (to == null) {
+                    return () -> FAILED + "my bag is full and there is no chest near " + Things.at(spot);
+                }
+                BlockPos at = to;
+                return Tools.then(Acts.open(at), () -> {
+                    int n = 0;
+                    for (var e : got.entrySet()) {
+                        n += Acts.shift(s -> Things.id(s).equals(e.getKey()), e.getValue(), false);
+                    }
+                    Chests.note(at);
+                    Acts.me().closeContainer();
+                    Companion.log("put " + n + " things into the chest at " + Things.at(at));
+                    int moved = n;
+                    return Tools.then(
+                            Job.pause(Acts.handTime()),
+                            () -> Tools.now(moved > 0 ? "ok" : FAILED + "the chest at " + Things.at(at) + " is full"));
+                });
+            }
+
+            private boolean defends() {
+                if (tool.equals("attack") || Acts.me().containerMenu != Acts.me().inventoryMenu) {
+                    return false;
+                }
+                if (fight != null) {
+                    String r = foe.distanceTo(Acts.me()) > 20 ? FAILED : fight.tick();
+                    if (r == null) {
+                        return true;
+                    }
+                    if (Job.ok(r)) {
+                        kills++;
+                    } else {
+                        skip = foe;
+                        skipped = time + 200;
+                    }
+                    Acts.still();
+                    fight = null;
+                }
+                if (time % 5 == 0 && Acts.me().getHealth() > Settings.now.weak) {
+                    LivingEntity e = hostile(
+                            10,
+                            m -> (m != skip || time > skipped) && (!Things.id(m).equals("creeper") || Acts.Fight.dares()));
+                    if (e != null) {
+                        Acts.still();
+                        foe = e;
+                        fight = new Acts.Fight(e);
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            @Override
+            public String tick() {
+                time++;
+                if (defends()) {
+                    return null;
+                }
+                if (child == null) {
+                    if (pause-- > 0) {
+                        return null;
+                    }
+                    int got = gained().values().stream().mapToInt(n -> n).sum();
+                    if (got > 0 && !part.equals("store") && (Acts.freeSlots() < 4 || chest != null && got >= 32)) {
+                        part = "store";
+                        child = store();
+                    } else if (!here().closerThan(spot, 5)) {
+                        part = "walk";
+                        child = Acts.Walk.near(spot, 3, false).anyhow();
+                    } else {
+                        part = "work";
+                        child = Tools.start(tool, args.deepCopy(), Settings.now.level);
+                    }
+                }
+                String r = child.tick();
+                if (r == null) {
+                    return null;
+                }
+                child = null;
+                Acts.still();
+                state = r;
+                if (Job.ok(r)) {
+                    troubles = 0;
+                    if (part.equals("work")) {
+                        rounds++;
+                        Companion.log("repeat " + tool + ", round " + rounds + " -> " + Tools.cut(r, 160));
+                        pause = 60;
+                    }
+                } else if (part.equals("work") && r.matches("(?s).*(nothing ripe|nothing lies|no free place|no place within|fewer than two|nothing was biting|nobody sells|I cannot reach).*")) {
+                    pause = 400; // nothing to do at the moment
+                } else {
+                    pause = troubles == 0 ? 100 : 1200;
+                    if (++troubles > 1) {
+                        tell(r.replace(FAILED, ""));
+                    }
+                    if (part.equals("store") && Acts.freeSlots() > 0) {
+                        part = "store"; // no second try before some work
+                    } else if (part.equals("store")) {
+                        part = "";
+                    }
+                }
+                return null;
+            }
+
+            @Override
+            public void cancel() {
+                if (child != null) {
+                    child.cancel();
+                    child = null;
+                }
+                if (fight != null) {
+                    fight.cancel();
+                    fight = null;
+                }
+                Acts.still();
+                Acts.me().closeContainer();
+            }
+
+            @Override
+            public String progress() {
+                return fight != null
+                        ? "defending itself"
+                        : child != null && !child.progress().isEmpty()
+                                ? child.progress()
+                                : "waiting, " + rounds + " rounds done";
+            }
+        };
     }
 
     private static LivingEntity hostile(double radius, Predicate<LivingEntity> which) {

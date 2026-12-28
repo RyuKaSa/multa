@@ -32,7 +32,9 @@ final class Brain {
             If someone only talks to you, just answer. If a request is unclear in a way that matters, ask one short question.
             Every result starts with ok or failed and ends with your state. After a failure read the reason and try something else; never repeat the same call three times. Never claim something that no result confirmed.
             Protection is built into your tools: you leave alone what players placed, what looks built, and everything close to a named place. If, and only if, the player explicitly asks you to break such blocks there, call the tool with asked=true. Chests and other blocks that hold things can never be broken, and players, pets and villagers can never be hurt. If a tool refuses, do not look for a way around it; tell the player.
-            Take from chests only what the task needs; "chop", "mine" or "gather" means out in the world. Use the tool that does the most in one call. When you have no food, ask the players for some. Your note is your memory: keep the plan and your progress there during longer tasks.""";
+            Take from chests only what the task needs; "chop", "mine" or "gather" means out in the world. Use the tool that does the most in one call. Before a long task prepare first: enough tools for all of it, their material as spare, food, and free space in the bag. When you have no food, ask the players for some. Your note is your memory: keep what you learned and positions there.
+            Several things to do, one after the other? Write them down with task_list, then do them one by one and call task_done after each; the list brings you to the next one by itself. If the player adds something, write the list again with it; if they want something else instead, replace it; if they want you to stop, empty it. "Without stopping", "keep doing", "forever": use repeat, which goes on by itself until the player ends it. Guarding, following and repeating have no end, so they come last in a list.
+            If you are stuck, read the map: dig exactly the block in the way, or place a block at your own feet to get one higher, then go on.""";
 
     private static final HttpClient HTTP =
             HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build();
@@ -50,6 +52,89 @@ final class Brain {
     }
 
     private record Call(String id, String name, JsonObject args, String problem) {}
+
+    /** One thing on the list. */
+    static final class Task {
+        String what = "", result = "";
+        /** open, done or failed */
+        String state = "open";
+    }
+
+    final List<Task> tasks = new ArrayList<>();
+    /** How often it was reminded of the same task without finishing it. */
+    private int nudges;
+
+    Task task() {
+        return tasks.stream().filter(t -> t.state.equals("open")).findFirst().orElse(null);
+    }
+
+    String list() {
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < tasks.size(); i++) {
+            Task t = tasks.get(i);
+            out.append(i + 1)
+                    .append(". [")
+                    .append(t == task() ? "now" : t.state)
+                    .append("] ")
+                    .append(t.what)
+                    .append(t.result.isEmpty() ? "" : " - " + t.result)
+                    .append('\n');
+        }
+        return out.toString().trim();
+    }
+
+    void plan(List<String> what) {
+        tasks.clear();
+        nudges = 0;
+        for (String w : what) {
+            Task t = new Task();
+            t.what = Tools.cut(w.trim(), 200);
+            if (!t.what.isEmpty() && tasks.size() < 15) {
+                tasks.add(t);
+            }
+        }
+        save();
+    }
+
+    /** Ticks off the task at hand and tells the next one. */
+    String finish(String result, boolean failed) {
+        Task t = task();
+        if (t == null) {
+            return Job.FAILED + "there is no open task on your list";
+        }
+        t.state = failed ? "failed" : "done";
+        t.result = Tools.cut(result, 160);
+        nudges = 0;
+        turns = 1; // every task has its own number of steps
+        save();
+        Companion.log("task " + t.state + ": " + t.what);
+        return "ok: " + t.state + ". "
+                + (task() == null
+                        ? "That was the last one. Your list:\n" + list() + "\nTell the player in one or two sentences how it went"
+                        : "Now do: " + task().what);
+    }
+
+    /** Something the player did not say but that needs a decision. Without a model it is only said in the chat. */
+    void event(String text, String plain) {
+        long now = System.currentTimeMillis();
+        var here = multa.body.blockPosition();
+        if (now - lastEvent < (here.closerThan(eventAt, 6) ? 1_800_000 : 300_000) || busy()) { // each one costs money
+            return;
+        }
+        lastEvent = now;
+        eventAt = here;
+        if (cannot() == null) {
+            turns = 0;
+            misses = 0;
+            told = false;
+            inbox.add("(No player wrote this. " + text + ")");
+        } else {
+            Talk.say(plain);
+        }
+    }
+
+    private long lastEvent;
+    private net.minecraft.core.BlockPos eventAt = net.minecraft.core.BlockPos.ZERO;
 
     String note = "";
     final List<String> calls = new ArrayList<>();
@@ -85,9 +170,15 @@ final class Brain {
     String postName = "";
     private Job duty;
     private int rest;
+    /** The call that gave the order, so that it can be given again after a restart. */
+    private String orderTool = "";
 
-    void order(String name, Supplier<Job> what) {
+    private JsonObject orderArgs = new JsonObject();
+
+    void order(String name, String tool, JsonObject args, Supplier<Job> what) {
         relieve();
+        orderTool = tool;
+        orderArgs = args;
         postName = name;
         post = what;
         rest = 0;
@@ -98,6 +189,34 @@ final class Brain {
         pauseDuty();
         post = null;
         postName = "";
+        orderTool = "";
+    }
+
+    /** Stops because it leaves the world or the server goes down; the order and the list stay for the next time. */
+    void leave() {
+        String tool = orderTool;
+        JsonObject args = orderArgs;
+        List<Task> list = List.copyOf(tasks);
+        stop();
+        orderTool = tool;
+        orderArgs = args;
+        tasks.addAll(list);
+        save();
+    }
+
+    /** Takes up the standing order from before it left. */
+    void resume() {
+        if (task() != null) {
+            Talk.say("My list is not finished; next is: " + task().what + ". Say \"multa, go on\" if I should continue.");
+        }
+        if (orderTool.isEmpty()) {
+            return;
+        }
+        String r = Tools.start(orderTool, orderArgs, Settings.now.level).tick();
+        Companion.log("goes on with its standing order " + orderTool + orderArgs + " -> " + r);
+        if (!postName.isEmpty()) {
+            Talk.say("I go on " + postName + ".");
+        }
     }
 
     private void pauseDuty() {
@@ -143,6 +262,11 @@ final class Brain {
     }
 
     private String now() {
+        long done = tasks.stream().filter(t -> !t.state.equals("open")).count();
+        return (task() == null ? "" : "task " + (done + 1) + "/" + tasks.size() + ", ") + act();
+    }
+
+    private String act() {
         return job != null
                 ? (current == null ? "a direct command" : current.name)
                         + (job.progress().isEmpty() ? "" : ": " + job.progress())
@@ -167,7 +291,9 @@ final class Brain {
         while (asked.size() > 6) {
             asked.removeFirst();
         }
+        lastEvent = 0;
         turns = 0;
+        nudges = 0;
         misses = 0;
         told = false;
         if (job != null && current != null) {
@@ -180,6 +306,7 @@ final class Brain {
 
     void stop() {
         relieve();
+        tasks.clear();
         if (job != null) {
             job.cancel();
         }
@@ -270,8 +397,17 @@ final class Brain {
         think();
     }
 
+    private net.minecraft.core.BlockPos mapped;
+
     private void end(String result) {
         String line = current.name + current.args + " -> " + Tools.cut(result, 160);
+        if (!Job.ok(result)
+                && Settings.now.level <= 3
+                && result.matches("(?s).*(no way to|in the way).*")
+                && !multa.body.blockPosition().equals(mapped)) {
+            mapped = multa.body.blockPosition(); // once for each spot, it is long
+            result += "\n" + Tools.map();
+        }
         calls.add(line);
         while (calls.size() > 200) {
             calls.removeFirst();
@@ -311,6 +447,9 @@ final class Brain {
                 new StringBuilder("You are " + multa.name() + ", the companion of " + multa.is.playerName + ".\n\n");
         if (!note.isBlank()) {
             out.append("Your note:\n").append(note).append("\n\n");
+        }
+        if (task() != null) {
+            out.append("Your task list:\n").append(list()).append("\n\n");
         }
         if (!calls.isEmpty()) {
             out.append("Your last calls:\n")
@@ -369,12 +508,15 @@ final class Brain {
                 text.append("(Meanwhile: ").append(aside).append(")\n");
                 aside = "";
             }
+            if (!fresh && task() != null) {
+                text.append("Your task list:\n").append(list()).append('\n');
+            }
             inbox.forEach(m -> text.append(m).append('\n'));
             inbox.clear();
             planning = s.plan && turns == 1;
             if (planning) {
                 text.append(
-                        "\n(If this is a task of several steps, first write your plan with note_write. If not, just do it or answer.)");
+                        "\n(If this is a task of several steps, first write them down with task_list, in order. If not, just do it or answer.)");
             }
             messages.add(message("user", text.toString().trim()));
         }
@@ -588,6 +730,18 @@ final class Brain {
                 Talk.say(text.isEmpty() ? "Done." : text);
             }
             multa.lastSaid = "";
+            if (task() != null && inbox.isEmpty() && !text.matches("(?s).*\\?\\W*")) { // a question waits for its answer
+                if (nudges++ < 2) {
+                    messages.add(message(
+                            "user",
+                            "(No player wrote this. Your task list is not finished:\n" + list()
+                                    + "\nIf the one marked now is done, call task_done; if it cannot be done, call it with failed=true; otherwise go on with it.)"));
+                    current = new Call("", "", new JsonObject(), null); // go on thinking
+                } else {
+                    Talk.say("I am not getting on with this: " + task().what + ". Tell me \"go on\" or give me something else.");
+                    nudges = 0;
+                }
+            }
             save();
             Chests.save();
             return;
@@ -695,6 +849,9 @@ final class Brain {
     private static final class State {
         String note = "";
         List<String> calls = new ArrayList<>(), asked = new ArrayList<>();
+        List<Task> tasks = new ArrayList<>();
+        String orderTool = "";
+        JsonObject orderArgs = new JsonObject();
     }
 
     void load() {
@@ -704,6 +861,9 @@ final class Brain {
                 note = s.note;
                 calls.addAll(s.calls);
                 asked.addAll(s.asked);
+                tasks.addAll(s.tasks == null ? List.of() : s.tasks);
+                orderTool = s.orderTool == null ? "" : s.orderTool;
+                orderArgs = s.orderArgs == null ? new JsonObject() : s.orderArgs;
             }
         } catch (Exception e) {
             Companion.LOG.warn("{} is unreadable, starting without a memory", file(), e);
@@ -715,6 +875,9 @@ final class Brain {
         s.note = note;
         s.calls = calls;
         s.asked = asked;
+        s.tasks = tasks;
+        s.orderTool = orderTool;
+        s.orderArgs = orderArgs;
         Settings.write(file(), Settings.GSON.toJson(s));
     }
 

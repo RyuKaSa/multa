@@ -39,7 +39,7 @@ final class Bell {
             if (m == null || m.body == null) {
                 Talk.tell(p, "Your multa is not in the world.");
             } else {
-                m.exit();
+                m.dismiss();
                 Talk.tell(p, m.name() + " has left; it keeps its things.");
             }
         } else if (m == null || m.body == null) {

@@ -9,7 +9,7 @@
    gold nugget gold
    ```
 3. **Give it a home:** it asks "Is this my home?". Say `yes` where it should live. It comes back there after dying and protects the place.
-4. **Give it orders in the chat:** `multa, chop 20 wood` · `multa, bring me 5 bread` · `multa, guard me` · `multa stop`
+4. **Give it orders in the chat:** `multa, chop 20 wood` · `multa, bring me 5 bread` · `multa, guard me` · `multa, farm sugar cane without stopping` · `multa stop`
 5. **Talk freely (optional):** with a key for a language model it understands any sentence and plans longer tasks. Type `/multa key`, answer A (only for you) or B (for everybody), then paste the key. Nobody else sees it. The model's provider charges you for its use.
 
 `/multa guide` shows this in the game, `/multa help` lists every command.

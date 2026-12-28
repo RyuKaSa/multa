@@ -196,7 +196,7 @@ public final class Talk {
             if (NAME.matcher(text)
                     .replaceAll("")
                     .toLowerCase(Locale.ROOT)
-                    .matches("\\W*(hey |hi )?\\W*(stop|halt|stopp|arrête)\\W*")) {
+                    .matches("\\W*(hey |hi )?\\W*(please )?(stop|halt|stopp|arrête)( (it|that|this|now|everything|please|all))*\\W*")) {
                 m.brain.stop();
                 say("Stopped.");
                 return;
@@ -433,7 +433,7 @@ public final class Talk {
                 })));
         What leave = c -> {
             String n = Multa.cur.name();
-            Multa.cur.exit();
+            Multa.cur.dismiss();
             tell(c, n + " has left; it keeps its things.");
         };
         root.then(command("despawn", "[number]", "send your multa away; it keeps its things and its place", false)

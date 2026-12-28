@@ -26,7 +26,7 @@ multa is a real player in the world, made by the server itself: no second accoun
 
 ## Simple orders, without a key
 
-`chop 20 wood`, `mine 10 iron`, `make a stone pickaxe`, `bring me 5 bread`, `kill 3 zombies`, `guard me`, `follow me`, `come here`, `stay here`, `go home`, `go to 100 64 -20`, `farm`, `fish`, `sort the chests`, `put everything in the chest`, `sleep`, `eat`, `remember this place as farm`. Join them with "and". Near a home or named place it takes trees and stone only if you add "here": `chop 10 wood here`. If it does not understand a part, it does nothing.
+`chop 20 wood`, `mine 10 iron`, `make a stone pickaxe`, `bring me 5 bread`, `kill 3 zombies`, `guard me`, `follow me`, `come here`, `stay here`, `go home`, `go to 100 64 -20`, `farm`, `farm sugar cane`, `farm sugar cane without stopping`, `plant sugar cane`, `repair the pickaxe`, `fish`, `sort the chests`, `put everything in the chest`, `sleep`, `eat`, `remember this place as farm`. Join them with "and". Near a home or named place it takes trees and stone only if you add "here": `chop 10 wood here`. If it does not understand a part, it does nothing.
 
 `/multa help` lists everything.
 

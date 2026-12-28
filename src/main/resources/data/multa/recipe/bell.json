@@ -1,0 +1,41 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "key": {
+    "G": "minecraft:gold_ingot",
+    "S": "minecraft:stick",
+    "N": "minecraft:iron_nugget"
+  },
+  "pattern": [
+    " S ",
+    "GGG",
+    "GNG"
+  ],
+  "result": {
+    "id": "minecraft:echo_shard",
+    "count": 1,
+    "components": {
+      "minecraft:custom_data": {
+        "multa": "bell"
+      },
+      "minecraft:item_model": "minecraft:bell",
+      "minecraft:max_stack_size": 1,
+      "minecraft:item_name": {
+        "text": "Multa Bell",
+        "color": "aqua"
+      },
+      "minecraft:lore": [
+        {
+          "text": "Right-click: call your multa",
+          "color": "gray",
+          "italic": false
+        },
+        {
+          "text": "Sneak + right-click: send it away",
+          "color": "gray",
+          "italic": false
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "multa",
+  "version": "${version}",
+  "name": "multa",
+  "description": "A companion player for everyone. Give it orders in the chat: it gathers, crafts, sorts, farms, builds and guards. Simple orders work at once; with a key for a language model you can talk to it freely. Only the host needs the mod.",
+  "authors": ["RyuKaSa"],
+  "contact": { "sources": "https://github.com/RyuKaSa/multa", "issues": "https://github.com/RyuKaSa/multa/issues" },
+  "license": "MIT",
+  "icon": "assets/multa/icon.png",
+  "environment": "*",
+  "mixins": ["multa.companion.mixins.json"],
+  "entrypoints": { "main": ["multa.companion.Companion"] },
+  "depends": { "fabricloader": ">=0.19.5", "minecraft": "26.3", "java": ">=25", "fabric-api": "*" }
+}

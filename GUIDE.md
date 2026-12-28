@@ -1,6 +1,6 @@
 # First steps with multa
 
-1. **Install:** put the multa file and [Fabric API](https://modrinth.com/mod/fabric-api) into the `mods` folder of your game or your server. Other players need nothing.
+1. **Install:** put the [multa file](https://github.com/RyuKaSa/multa/releases/latest) and [Fabric API](https://modrinth.com/mod/fabric-api) into the `mods` folder of your game or your server. Other players need nothing.
 2. **Call it:** type `/multa spawn`, or craft a Multa Bell and right-click with it. Sneak and right-click sends it away.
 
    ```

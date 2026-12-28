@@ -12,8 +12,8 @@ multa is a real player in the world, made by the server itself: no second accoun
 
 ## Installing
 
-- There is no ready-made download yet; [build the file yourself](#building).
-- Put `multa-….jar` and [Fabric API](https://modrinth.com/mod/fabric-api) into the `mods` folder of your game (solo) or of the server. **Other players need nothing.**
+- Download `multa-….jar` from the [releases](https://github.com/RyuKaSa/multa/releases/latest).
+- Put it and [Fabric API](https://modrinth.com/mod/fabric-api) into the `mods` folder of your game (solo) or of the server. **Other players need nothing.**
 - **A key is optional.** Without one, multa understands simple English orders. With one it understands any sentence and plans longer tasks. The mod is set up for [OpenRouter](https://openrouter.ai). Any address that speaks the OpenAI chat format works, also a free model on your own computer (`/multa url`).
 
 ## First steps

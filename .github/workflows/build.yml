@@ -16,6 +16,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
+      max-parallel: 3 # more at once, and the library servers refuse
       matrix:
         minecraft: ["26.1.2", "26.2", "26.3", "26.4.1"]
         loader: [fabric, neoforge]
@@ -36,7 +37,13 @@ jobs:
             echo "::error::The tag is $GITHUB_REF_NAME, but gradle.properties says $version"
             exit 1
           fi
-      - run: ./gradlew build --console=plain -Pmc=${{ matrix.minecraft }} -Ploader=${{ matrix.loader }}
+      - name: Build, up to three times when a library server refuses
+        run: |
+          for n in 1 2 3; do
+            ./gradlew build --console=plain -Pmc=${{ matrix.minecraft }} -Ploader=${{ matrix.loader }} && exit 0
+            sleep $((n * 30))
+          done
+          exit 1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: multa-${{ matrix.minecraft }}-${{ matrix.loader }}

@@ -5,6 +5,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import net.minecraft.world.level.block.state.BlockState;
 import java.util.Set;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.ArrayDeque;
 import com.google.gson.JsonParser;
@@ -157,6 +158,42 @@ final class Tools {
         return s.isAir() || Guard.refuses(Acts.level(), p) == null ? '#' : 'X'; // closed caves look like stone
     }
 
+    private static Job places(JsonObject a) {
+        List<BlockPos> all = new ArrayList<>(List.of(pos(a).immutable()));
+        if (a.get("more").isJsonArray()) {
+            a.getAsJsonArray("more").forEach(e -> all.add(Things.pos(e.getAsString()).immutable()));
+        }
+        return new Job.Script() {
+            private int at, set, row;
+            private String why = "";
+
+            @Override
+            Job next() {
+                if (at > 0) {
+                    if (Job.ok(last)) {
+                        set++;
+                        row = 0;
+                    } else {
+                        why = last.replace(FAILED, "");
+                        row++;
+                    }
+                }
+                if (at == all.size() || at >= 100 || row >= 8) {
+                    String end = "set " + set + " of " + all.size() + (why.isEmpty() ? "" : "; the last problem: " + why)
+                            + (row >= 8 ? "; stopped after 8 failures in a row" : "");
+                    return set > 0 ? done("ok: " + end) : fail(end);
+                }
+                BlockPos p = all.get(at++);
+                JsonObject one = new JsonObject();
+                one.add("item", a.get("item"));
+                one.addProperty("x", p.getX());
+                one.addProperty("y", p.getY());
+                one.addProperty("z", p.getZ());
+                return Tools.start("place", one, 1);
+            }
+        };
+    }
+
     static Job now(String result) {
         return () -> result;
     }
@@ -209,7 +246,7 @@ final class Tools {
         tool(
                 "wait",
                 "12345",
-                "Wait some seconds.",
+                "Wait some seconds, for example for a furnace. Not needed for a standing order, that runs by itself after your answer.",
                 a -> Job.pause(20 * number(a, "seconds", 5, 1, 300)),
                 "seconds int! 1 to 300");
         tool(
@@ -289,12 +326,12 @@ final class Tools {
         tool(
                 "window",
                 "125",
-                "Shows every numbered slot of the open window, or of your own bag with its 2x2 crafting grid if nothing is open.",
+                "Shows every numbered slot of the open window, or of your own bag if nothing is open.",
                 a -> now(window()));
         tool(
                 "move_item",
                 "125",
-                "Move items from one slot to another in the open window, for example of an anvil, grindstone, stonecutter, smithing or enchanting table that you opened with use_block. Crafting is done by hand: lay the material into the grid, then move the result out.",
+                "Move items from one slot to another in the open window, for example of an anvil, grindstone, stonecutter, smithing or enchanting table that you opened with use_block.",
                 a -> now(moveItem(
                         number(a, "from", -1, -1, 200), number(a, "to", -1, -1, 200), number(a, "count", 64, 1, 64))),
                 "from int! slot number",
@@ -327,16 +364,20 @@ final class Tools {
 
         tool(
                 "craft",
-                "234",
-                "Craft an item from what is in your bag. Uses a crafting table nearby, or sets one down and takes it along again.",
-                a -> Works.craft(item(a), number(a, "count", 1, 1, 640)),
-                "item string! for example stone_pickaxe",
+                "1234",
+                "Craft an item from what is in your bag, any number in one call. Uses a crafting table nearby, or sets one down and takes it along again.",
+                a -> Settings.now.level <= 2
+                        ? Works.make(item(a), number(a, "count", 1, 0, 2000))
+                        : Works.craft(item(a), number(a, "count", 1, 1, 640)),
+                "item string! the finished item, for example bread",
                 "count int how many");
         tool(
                 "smelt",
-                "234",
+                "1234",
                 "Smelt or cook in a furnace nearby; fuel comes from your bag.",
-                a -> Works.smelt(item(a), number(a, "count", 1, 1, 256)),
+                a -> Settings.now.level <= 2
+                        ? Works.smeltAll(text(a, "item", "ores").toLowerCase(java.util.Locale.ROOT).trim(), number(a, "count", 0, 0, 2000))
+                        : Works.smelt(item(a), number(a, "count", 1, 1, 256)),
                 "item string! the RESULT, for example iron_ingot",
                 "count int how many");
         tool("recipe", "234", "What an item is made of.", a -> now(Recipes.describe(item(a))), "item string! the item");
@@ -357,8 +398,11 @@ final class Tools {
         tool(
                 "place",
                 "1234",
-                "Set one block from your bag down at a position; walks there if needed. At your own feet you jump and set it under yourself, so you stand one higher.",
+                "Set blocks from your bag down at a position, or at many positions in one call; walks there if needed. At your own feet you jump and set it under yourself, so you stand one higher.",
                 a -> {
+                    if (a.has("more")) {
+                        return places(a);
+                    }
                     BlockPos p = pos(a);
                     if (p.equals(Acts.me().blockPosition())) {
                         return Acts.up(p, s -> Things.id(s).equals(item(a)));
@@ -378,7 +422,8 @@ final class Tools {
                 "item string! the block",
                 "x int!",
                 "y int!",
-                "z int!");
+                "z int!",
+                "more array further positions, each as \"x y z\"; always use this when there are several");
         tool(
                 "pick_up",
                 "123",
@@ -563,11 +608,12 @@ final class Tools {
                     }
                     JsonObject args = with;
                     String what = with.has("crop") ? text(with, "crop", "") : with.has("name") ? text(with, "name", "") : text(with, "item", "");
+                    Map<String, Integer> gains = new HashMap<>();
                     return order(
                             "repeating " + t + (what.isEmpty() ? "" : " " + what) + " at " + Things.at(spot),
                             "repeat",
                             a,
-                            () -> Works.repeat(t, args, spot, chest));
+                            () -> Works.repeat(t, args, spot, chest, gains));
                 },
                 "tool string! " + REPEATS.replace("|", ", "),
                 "args object the arguments for that tool, for example {\"crop\": \"sugar_cane\"}",
@@ -687,23 +733,23 @@ final class Tools {
         tool(
                 "take",
                 "12",
-                "Take items out of a chest.",
-                a -> chest(a, true),
-                "item string! an item, a group such as food, or all",
-                "count int how many, else all of it",
-                "x int! the chest",
-                "y int!",
-                "z int!");
+                "Take items out of chests, several kinds in one call. Without a position it goes to all known chests nearby that hold them.",
+                a -> a.has("x") ? chest(a, true) : chests(a, true),
+                "item string! an item, several with commas such as coal,raw_iron,raw_gold, a group such as food, or all",
+                "count int how many of each, else all of it",
+                "x int the chest, if it must be a certain one",
+                "y int",
+                "z int");
         tool(
                 "put",
                 "12",
-                "Put items from your bag into a chest.",
-                a -> chest(a, false),
+                "Put items from your bag into chests, several kinds in one call. Without a position each kind goes where the same lies already.",
+                a -> a.has("x") ? chest(a, false) : chests(a, false),
                 "item string! an item, a group such as mob_drops, or all",
                 "count int how many, else all of it",
-                "x int! the chest",
-                "y int!",
-                "z int!");
+                "x int the chest",
+                "y int",
+                "z int");
 
         tool(
                 "get",
@@ -783,6 +829,22 @@ final class Tools {
         return ALL.values().stream().filter(t -> t.levels.contains("" + level)).toList();
     }
 
+    /** What is true at some levels only. */
+    private static String more(String tool, int level) {
+        return switch (tool) {
+            case "craft" -> level <= 2
+                    ? " Makes the steps in between by itself too, for example hay_block to wheat to bread. Count 0 makes as many as the bag allows."
+                    : "";
+            case "smelt" -> level <= 2
+                    ? " Does the whole job in one call: takes the material and coal out of known chests, fills all furnaces nearby, waits, collects everything into your bag. Item can also be ores (every ore and raw metal) or several with commas; without count all of it."
+                    : "";
+            case "move_item" -> level <= 2
+                    ? " Not for crafting and furnaces: that is what craft and smelt are for. The answer shows all slots again."
+                    : " Crafting is done by hand: lay the material into the grid (your bag has one of 2x2), then move the result out.";
+            default -> "";
+        };
+    }
+
     static JsonArray schema(int level) {
         JsonArray out = new JsonArray();
         for (Tool t : forLevel(level)) {
@@ -812,7 +874,7 @@ final class Tools {
             parameters.add("required", must);
             JsonObject function = new JsonObject();
             function.addProperty("name", t.name);
-            function.addProperty("description", t.about);
+            function.addProperty("description", t.about + more(t.name, level));
             function.add("parameters", parameters);
             JsonObject one = new JsonObject();
             one.addProperty("type", "function");
@@ -887,7 +949,7 @@ final class Tools {
         return "[at " + Things.at(Acts.me().blockPosition()) + "; health "
                 + Math.round(Acts.me().getHealth()) + "/20; food "
                 + Acts.me().getFoodData().getFoodLevel() + "/20; "
-                + (Multa.cur.brain.postName.isEmpty() ? "" : "standing order: " + Multa.cur.brain.postName + "; ")
+                + Multa.cur.brain.post()
                 + (t < 12500 ? "day" : t < 23500 ? "night" : "dawn") + "]";
     }
 
@@ -1144,7 +1206,7 @@ final class Tools {
         boolean own = menu == Acts.me().inventoryMenu;
         StringBuilder out = new StringBuilder("ok: "
                 + (own
-                        ? "your bag: 0 = crafted result, 1-4 = 2x2 grid (row by row), 5-8 = armour, 9-35 = bag, 36-44 = hotbar, 45 = other hand"
+                        ? "your bag: " + (Settings.now.level <= 2 ? "" : "0 = crafted result, 1-4 = 2x2 grid (row by row), ") + "5-8 = armour, 9-35 = bag, 36-44 = hotbar, 45 = other hand"
                         : menu instanceof net.minecraft.world.inventory.AnvilMenu anvil
                                 ? "anvil: 0 = the thing, 1 = material or second thing, 2 = result, 3-38 = your bag; costs " + anvil.getCost() + " levels, you have " + Acts.me().experienceLevel
                         : menu instanceof CraftingMenu
@@ -1168,6 +1230,12 @@ final class Tools {
             return Job.FAILED + "there is no such slot; see window";
         }
         Slot a = menu.getSlot(from), b = menu.getSlot(to);
+        if (Settings.now.level <= 2 && b.container instanceof net.minecraft.world.inventory.CraftingContainer) {
+            return Job.FAILED + "do not craft slot by slot; call craft with the finished item, it makes any number in one call";
+        }
+        if (Settings.now.level <= 2 && menu instanceof AbstractFurnaceMenu) {
+            return Job.FAILED + "do not run furnaces slot by slot; call smelt, it fills all furnaces, waits and collects in one call";
+        }
         if (!a.hasItem()) {
             return Job.FAILED + "slot " + from + " is empty";
         }
@@ -1199,7 +1267,7 @@ final class Tools {
                 + (grid
                         ? "; the result slot now shows "
                                 + (out.isEmpty() ? "nothing" : out.getCount() + " " + Things.id(out))
-                        : "");
+                        : Settings.now.level <= 2 ? ". " + window().substring(4) : "");
     }
 
     private static String equip(String item) {
@@ -1340,6 +1408,92 @@ final class Tools {
                                             ? "the chest holds only " + now
                                             : "nothing was moved; your bag has none of it or the chest is full"));
         });
+    }
+
+    /** Without a position: takes from every known chest nearby, or puts each kind where the same lies already. */
+    private static Job chests(JsonObject a, boolean take) {
+        Predicate<ItemStack> what = Things.items(text(a, "item", ""));
+        int count = number(a, "count", 99999, 1, 99999);
+        Map<String, Integer> start = Things.count(Acts.me().getInventory().getNonEquipmentItems());
+        Set<BlockPos> been = new HashSet<>();
+        return new Job.Script() {
+            private BlockPos at;
+            private String full = "";
+
+            private Map<String, Integer> now() {
+                return Things.count(Acts.me().getInventory().getNonEquipmentItems());
+            }
+
+            /** How much of this kind is still to be moved. */
+            private int left(String i) {
+                int moved = Math.abs(now().getOrDefault(i, 0) - start.getOrDefault(i, 0));
+                return Math.min(count - moved, take ? 99999 : now().getOrDefault(i, 0));
+            }
+
+            private boolean wanted(String i) {
+                return Recipes.exists(i) && what.test(Recipes.stack(i)) && left(i) > 0;
+            }
+
+            @Override
+            Job next() {
+                if (at != null) {
+                    if (Job.ok(last)) {
+                        Acts.handTime();
+                        Set<String> inside = Chests.note(at).items.keySet();
+                        boolean only = been.contains(null);
+                        for (String i : new ArrayList<>(take ? inside : now().keySet())) {
+                            if (wanted(i) && (take || only || inside.contains(i))) {
+                                Acts.shift(s -> Things.id(s).equals(i), left(i), take);
+                            }
+                        }
+                        Chests.note(at);
+                    } else {
+                        full = last.replace(FAILED, "");
+                    }
+                    Acts.me().closeContainer();
+                    been.add(at);
+                    at = null;
+                    return Job.pause(Acts.handTime());
+                }
+                if (!take || Acts.freeSlots() > 0) {
+                    at = Chests.with(i -> wanted(i) && (take || now().containsKey(i))).stream()
+                            .map(Map.Entry::getKey)
+                            .filter(p -> !been.contains(p) && p.closerThan(Acts.me().blockPosition(), 48))
+                            .findFirst()
+                            .orElse(null);
+                }
+                if (at == null && !take && now().keySet().stream().anyMatch(this::wanted)) { // nowhere the same: into the nearest with room
+                    been.add(null);
+                    at = Chests.around(Acts.me().blockPosition(), 24).stream()
+                            .filter(p -> !been.contains(p))
+                            .min(java.util.Comparator.comparingDouble(p -> p.distSqr(Acts.me().blockPosition())))
+                            .orElse(null);
+                }
+                if (at != null) {
+                    return Acts.open(at);
+                }
+                Map<String, Integer> moved = new HashMap<>(), now = now();
+                Set<String> all = new HashSet<>(start.keySet());
+                all.addAll(now.keySet());
+                all.forEach(i -> {
+                    int n = Math.abs(now.getOrDefault(i, 0) - start.getOrDefault(i, 0));
+                    if (n > 0) {
+                        moved.put(i, n);
+                    }
+                });
+                been.remove(null);
+                String where = String.join(", ", been.stream().map(Things::at).toList());
+                return moved.isEmpty()
+                        ? fail(take ? "no known chest within 48 blocks holds that; look with chests" : "nothing was moved; your bag has none of it or no chest has room" + (full.isEmpty() ? "" : " (" + full + ")"))
+                        : done("ok: " + (take ? "took " : "put away ") + Things.list(moved) + " (chests: " + where + ")"
+                                + (take && Acts.freeSlots() == 0 ? "; your bag is full" : ""));
+            }
+
+            @Override
+            public String progress() {
+                return take ? "taking things out of chests" : "putting things away";
+            }
+        };
     }
 
     private static Job sort(JsonObject a) {

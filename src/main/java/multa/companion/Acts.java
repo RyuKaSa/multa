@@ -532,6 +532,16 @@ final class Acts {
         }
     }
 
+    /** Takes back what was left lying in the small crafting grid of the bag. */
+    static void emptyGrid() {
+        for (var s : me().inventoryMenu.slots) {
+            if (s.container instanceof net.minecraft.world.inventory.CraftingContainer && s.hasItem()) {
+                ItemStack i = s.remove(64);
+                me().getInventory().placeItemBackInInventory(i, net.minecraft.util.Prediction.PREDICTED);
+            }
+        }
+    }
+
     /** Jumps and sets this block under itself. */
     static Job up(BlockPos feet, Predicate<ItemStack> what) {
         BlockPos from = feet.immutable();

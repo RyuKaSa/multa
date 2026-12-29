@@ -153,6 +153,114 @@ final class Works {
     }
 
     /** Makes some of an item with the recipe book of the crafting grid; the material has to be in the bag. */
+    private record Make(String item, int count) {}
+
+    /** The crafting steps, in order, for so many from what is there; false if it is not enough. */
+    private static boolean steps(String item, int count, Map<String, Integer> left, Set<String> path, List<Make> out) {
+        if (path.size() > 5 || path.contains(item)) {
+            return false;
+        }
+        Set<String> deeper = new HashSet<>(path);
+        deeper.add(item);
+        for (Recipes.Way w : Recipes.ways(item).stream()
+                .filter(w -> !w.furnace())
+                .sorted(java.util.Comparator.comparingDouble(w -> Recipes.price(w, left)))
+                .limit(4)
+                .toList()) {
+            Map<String, Integer> now = new HashMap<>(left);
+            List<Make> list = new ArrayList<>();
+            boolean fine = true;
+            for (var e : Recipes.needs(w, count, now).entrySet()) {
+                int missing = e.getValue() - now.getOrDefault(e.getKey(), 0);
+                if (missing > 0 && !steps(e.getKey(), missing, now, deeper, list)) {
+                    fine = false;
+                    break;
+                }
+                now.merge(e.getKey(), -e.getValue(), Integer::sum);
+            }
+            if (fine) {
+                now.merge(item, (count + w.makes() - 1) / w.makes() * w.makes(), Integer::sum);
+                left.clear();
+                left.putAll(now);
+                out.addAll(list);
+                out.add(new Make(item, count));
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static List<Make> steps(String item, int count) {
+        List<Make> out = new ArrayList<>();
+        return steps(item, count, bag(), Set.of(), out) ? out : null;
+    }
+
+    /** Crafts with everything in between, for example hay to wheat to bread. Count 0: as many as the bag allows. */
+    static Job make(String item, int count) {
+        return new Job.Script() {
+            private List<Make> list;
+            private int at, before;
+
+            @Override
+            Job next() {
+                if (list == null) {
+                    if (!Recipes.exists(item)) {
+                        return fail("there is no item called " + item);
+                    }
+                    Acts.emptyGrid();
+                    before = Acts.have(item);
+                    int most = 0;
+                    if (count == 0 || steps(item, count) == null) { // how many are possible
+                        for (int add = 1024; add > 0; add /= 2) {
+                            most += steps(item, most + add) != null ? add : 0;
+                        }
+                    }
+                    if (count > 0 && most > 0) {
+                        return fail("your bag has material for only " + most + " " + item + "; get more, or craft with count 0 for as many as possible");
+                    }
+                    list = steps(item, count == 0 ? most : count);
+                    if (list == null || count == 0 && most == 0) {
+                        list = List.of();
+                        at = -1;
+                        return craft(item, Math.max(1, count)); // it says what is missing
+                    }
+                    boolean table = list.stream().anyMatch(m -> Recipes.best(m.item, false, bag()).table());
+                    if (table && Acts.have("crafting_table") == 0 && find(s -> Things.id(s).equals("crafting_table"), 24, 1).isEmpty()) {
+                        List<Make> first = steps("crafting_table", 1);
+                        if (first == null) {
+                            return fail("this needs a crafting table: there is none within 24 blocks, and no planks for one in the bag");
+                        }
+                        list = new ArrayList<>(first); // then looks again, because that took planks
+                        at = 0;
+                        Job one = new Job.Script() {
+                            private int i;
+
+                            @Override
+                            Job next() {
+                                return i > 0 && !Job.ok(last) || i == first.size() ? done(last) : craft(first.get(i).item, first.get(i++).count);
+                            }
+                        };
+                        return Tools.then(one, () -> make(item, count));
+                    }
+                } else if (at < 0 || !Job.ok(last)) {
+                    return fail(last.replace(FAILED, ""));
+                } else if (at == 0) {
+                    return done(last);
+                }
+                if (at == list.size()) {
+                    return done("ok: crafted " + (Acts.have(item) - before) + " " + item + "; you have " + Acts.have(item) + " now");
+                }
+                Make m = list.get(at++);
+                return craft(m.item, m.count);
+            }
+
+            @Override
+            public String progress() {
+                return "crafting " + item;
+            }
+        };
+    }
+
     static Job craft(String item, int count) {
         return new Job.Script() {
             private int step, made;
@@ -503,6 +611,257 @@ final class Works {
     }
 
     /** Smelts in a furnace nearby, or in one it brings along. */
+    private static final List<String> FUELS = List.of("coal", "charcoal", "coal_block", "dried_kelp_block");
+
+    /** Everything of a kind through all furnaces nearby, with what lies in the bag and in known chests. Count 0: all of it. */
+    static Job smeltAll(String wish, int count) {
+        return new Job.Script() {
+            private final Map<String, String> kinds = new HashMap<>();
+            private final Map<String, Integer> before = bag();
+            private final List<Map.Entry<BlockPos, String>> fetch = new ArrayList<>();
+            private final Set<BlockPos> loaded = new HashSet<>(), closed = new HashSet<>();
+            private int step, fed, idle, time;
+            private boolean ending;
+            private BlockPos at;
+            private String why = "";
+
+            private int in() {
+                return bag().entrySet().stream().filter(e -> kinds.containsKey(e.getKey())).mapToInt(Map.Entry::getValue).sum();
+            }
+
+            private int limit() {
+                return count > 0 ? count - fed : 99999;
+            }
+
+            private net.minecraft.world.level.block.entity.AbstractFurnaceBlockEntity oven(BlockPos p) {
+                return Acts.level().getBlockEntity(p) instanceof net.minecraft.world.level.block.entity.AbstractFurnaceBlockEntity f ? f : null;
+            }
+
+            /** What of ours fits into this furnace now, or null. */
+            private String next(BlockPos p) {
+                var f = oven(p);
+                if (f == null || limit() < 1) {
+                    return null;
+                }
+                String in = Things.id(f.getItem(0)), out = f.getItem(2).isEmpty() ? "" : Things.id(f.getItem(2));
+                BlockState s = Acts.level().getBlockState(p);
+                return bag().keySet().stream()
+                        .filter(kinds::containsKey)
+                        .filter(i -> f.getItem(0).isEmpty() || i.equals(in) && f.getItem(0).getCount() < 33)
+                        .filter(i -> out.isEmpty() || out.equals(kinds.get(i)))
+                        .filter(i -> Works.oven(s, i, kinds.get(i)))
+                        .findFirst()
+                        .orElse(null);
+            }
+
+            /** Something of ours is ready and nothing more is burning on it. */
+            private boolean ready(BlockPos p) {
+                var f = oven(p);
+                return f != null && !f.getItem(2).isEmpty() && kinds.containsValue(Things.id(f.getItem(2))) && (f.getItem(0).isEmpty() || f.getItem(2).getCount() >= 48);
+            }
+
+            private boolean needsFuel(BlockPos p) {
+                var f = oven(p);
+                return f != null && loaded.contains(p) && !f.getItem(0).isEmpty() && f.getItem(1).isEmpty()
+                        && !Acts.level().getBlockState(p).getValue(BlockStateProperties.LIT);
+            }
+
+            private String fuel() {
+                Map<String, Integer> b = bag();
+                return FUELS.stream()
+                        .filter(b::containsKey)
+                        .findFirst()
+                        .orElse(b.keySet().stream()
+                                .filter(f -> !kinds.containsKey(f) && (f.endsWith("_planks") || f.endsWith("_log")))
+                                .findFirst()
+                                .orElse(null));
+            }
+
+            private String result() {
+                Map<String, Integer> now = bag(), out = new HashMap<>();
+                for (String r : new HashSet<>(kinds.values())) {
+                    int n = now.getOrDefault(r, 0) - before.getOrDefault(r, 0);
+                    if (n > 0 && (!FUELS.contains(r) || wish.contains(r))) { // else it is spare fuel
+                        out.put(r, n);
+                    }
+                }
+                Map<String, Integer> left = new HashMap<>(now);
+                left.keySet().retainAll(kinds.keySet());
+                return (out.isEmpty() ? FAILED + "nothing was smelted" : "ok: smelted, now in your bag: " + Things.list(out))
+                        + (left.isEmpty() || count > 0 ? "" : "; not smelted: " + Things.list(left)) + (why.isEmpty() ? "" : "; " + why);
+            }
+
+            @Override
+            Job next() {
+                time++;
+                if (step == 0) {
+                    boolean ores = wish.matches("|all|everything|ores?|minerals|metals?");
+                    var what = ores ? null : Things.items(wish);
+                    Recipes.smelts().forEach((i, r) -> {
+                        if (ores ? i.matches("raw_(iron|gold|copper)|.*_ore|ancient_debris")
+                                : what.test(Recipes.stack(i)) || what.test(Recipes.stack(r))) {
+                            kinds.put(i, r);
+                        }
+                    });
+                    if (kinds.isEmpty()) {
+                        return fail(wish + " does not go into a furnace and does not come out of one");
+                    }
+                    int have = in();
+                    for (var c : Chests.with(kinds::containsKey)) {
+                        if (c.getKey().closerThan(here(), 48) && (count == 0 || have < count)) {
+                            fetch.add(Map.entry(c.getKey(), "in"));
+                            have += c.getValue();
+                        }
+                    }
+                    int need = have == 0 ? 0 : (Math.min(have, count > 0 ? count : 99999) + 7) / 8 + 4, // some spare, because every furnace needs whole pieces
+                             coal = Acts.have("coal") + Acts.have("charcoal") + 9 * Acts.have("coal_block");
+                    for (var c : Chests.with(FUELS::contains)) {
+                        if (coal < need && c.getKey().closerThan(here(), 48)) {
+                            fetch.add(Map.entry(c.getKey(), "fuel " + (need - coal)));
+                            coal += c.getValue();
+                        }
+                    }
+                    step = 1;
+                }
+                if (step == 2) {
+                    if (Job.ok(last)) {
+                        Acts.handTime();
+                        String w = fetch.removeFirst().getValue();
+                        if (w.equals("in")) {
+                            int most = count > 0 ? count - in() : 99999;
+                            for (String i : kinds.keySet()) { // some room must stay for what comes out
+                                while (most > 0 && Acts.freeSlots() > 6) {
+                                    int n = Acts.shift(s -> Things.id(s).equals(i), Math.min(most, 64), true);
+                                    most -= n;
+                                    if (n == 0) {
+                                        break;
+                                    }
+                                }
+                            }
+                        } else {
+                            Acts.shift(s -> FUELS.contains(Things.id(s)), Integer.parseInt(w.substring(5)), true);
+                        }
+                        Chests.note(at);
+                    } else {
+                        fetch.removeFirst();
+                    }
+                    Acts.me().closeContainer();
+                    step = 1;
+                    return Job.pause(Acts.handTime());
+                }
+                if (step == 1) {
+                    if (!fetch.isEmpty()) {
+                        at = fetch.getFirst().getKey();
+                        step = 2;
+                        return Acts.open(at);
+                    }
+                    step = 3;
+                }
+                if (step == 4) {
+                    step = 3;
+                    if (!(Acts.me().containerMenu instanceof AbstractFurnaceMenu menu)) {
+                        closed.add(at);
+                        return Job.pause(1);
+                    }
+                    if (kinds.containsValue(Things.id(menu.getSlot(2).getItem()))) {
+                        Acts.click(2, 0, ContainerInput.QUICK_MOVE);
+                    }
+                    String in = next(at), fuel = fuel();
+                    if (in != null) {
+                        int free = Math.max(1, (int) ovens().stream().filter(p -> next(p) != null).count());
+                        int n = Math.min(64 - menu.getSlot(0).getItem().getCount(), Math.min(limit(), Math.max(8, (Acts.have(in) + free - 1) / free)));
+                        int had = Acts.have(in);
+                        insert(menu, 0, in, n);
+                        fed += had - Acts.have(in);
+                        loaded.add(at);
+                    }
+                    int inside = kinds.containsKey(Things.id(menu.getSlot(0).getItem())) ? menu.getSlot(0).getItem().getCount() : 0;
+                    ItemStack there = menu.getSlot(1).getItem();
+                    if (inside > 0 && fuel != null && (there.isEmpty() || Things.id(there).equals(fuel))) {
+                        int need = fuel.matches("coal|charcoal") ? (inside + 7) / 8 : fuel.endsWith("_block") ? 1 : (inside * 2 + 2) / 3;
+                        insert(menu, 1, fuel, Math.min(64, need) - there.getCount());
+                    }
+                    if (ending && kinds.containsKey(Things.id(menu.getSlot(0).getItem()))) { // cold: the material comes back out
+                        fed -= menu.getSlot(0).getItem().getCount();
+                        Acts.click(0, 0, ContainerInput.QUICK_MOVE);
+                    }
+                    Acts.me().closeContainer();
+                    return Job.pause(Acts.handTime());
+                }
+                List<BlockPos> all = ovens();
+                if (all.isEmpty()) {
+                    return in() == 0 ? fail("nothing to smelt in your bag or in known chests nearby") : fail("no free furnace within 24 blocks");
+                }
+                boolean fuel = fuel() != null;
+                if (Acts.freeSlots() > 0) {
+                    at = all.stream()
+                            .filter(p -> ready(p) || fuel && (next(p) != null || needsFuel(p)))
+                            .min(java.util.Comparator.comparingDouble(p -> p.distSqr(here())))
+                            .orElse(null);
+                    if (at != null) {
+                        idle = 0;
+                        step = 4;
+                        return Acts.open(at);
+                    }
+                }
+                boolean burning = all.stream().anyMatch(p -> loaded.contains(p) && oven(p) != null && !oven(p).getItem(0).isEmpty()
+                        && (Acts.level().getBlockState(p).getValue(BlockStateProperties.LIT) || !oven(p).getItem(1).isEmpty()));
+                if (burning && idle++ < 700) {
+                    return Job.pause(20);
+                }
+                if (in() == 0 && loaded.isEmpty()) {
+                    return !Job.ok(result()) ? fail("nothing to smelt in your bag or in known chests nearby") : done(result());
+                }
+                if (!fuel && (in() > 0 && limit() > 0 || all.stream().anyMatch(this::needsFuel))) {
+                    ending = true;
+                    at = all.stream().filter(this::needsFuel).findFirst().orElse(null);
+                    if (at != null && Acts.freeSlots() > 0 && idle++ < 760) {
+                        step = 4;
+                        return Acts.open(at);
+                    }
+                    why = "there is no fuel left (coal, charcoal; planks and logs only if they are in your bag, ask before you take wood for that)";
+                } else if (Acts.freeSlots() == 0) {
+                    why = "your bag is full";
+                }
+                String r = result();
+                return Job.ok(r) ? done(r) : fail(r.replace(FAILED, ""));
+            }
+
+            private List<BlockPos> ovens() {
+                return find(s -> Things.id(s).matches("furnace|blast_furnace|smoker"), 24, 24).stream()
+                        .filter(p -> !closed.contains(p))
+                        .toList();
+            }
+
+            @Override
+            public void cancel() {
+                super.cancel();
+                Acts.me().closeContainer();
+            }
+
+            @Override
+            public String progress() {
+                return "smelting, " + fed + " put in so far";
+            }
+        };
+    }
+
+    private static void insert(AbstractFurnaceMenu menu, int slot, String what, int n) {
+        for (int i = 3; i < menu.slots.size() && n > 0; i++) {
+            ItemStack s = menu.getSlot(i).getItem();
+            if (!s.isEmpty() && Things.id(s).equals(what)) {
+                int take = Math.min(n, s.getCount());
+                ItemStack rest = menu.getSlot(slot).safeInsert(s.split(take));
+                n -= take - rest.getCount();
+                s.grow(rest.getCount());
+                menu.getSlot(i).setChanged();
+                if (!rest.isEmpty()) {
+                    return;
+                }
+            }
+        }
+    }
+
     static Job smelt(String item, int count) {
         return new Job.Script() {
             private int step, got, waited;
@@ -581,8 +940,8 @@ final class Works {
                             }
                             return fail("somebody else is using the furnace at " + Things.at(furnace));
                         }
-                        put(menu, 0, in, Math.min(64, Math.min(count, Acts.have(in))));
-                        put(
+                        insert(menu, 0, in, Math.min(64, Math.min(count, Acts.have(in))));
+                        insert(
                                 menu,
                                 1,
                                 fuel,
@@ -628,22 +987,6 @@ final class Works {
                                 ? done("ok: smelted " + got + " " + item
                                         + (got < count ? "; then material or fuel ran out" : ""))
                                 : fail("nothing was smelted");
-                    }
-                }
-            }
-
-            private void put(AbstractFurnaceMenu menu, int slot, String what, int n) {
-                for (int i = 3; i < menu.slots.size() && n > 0; i++) {
-                    ItemStack s = menu.getSlot(i).getItem();
-                    if (!s.isEmpty() && Things.id(s).equals(what)) {
-                        int take = Math.min(n, s.getCount());
-                        ItemStack rest = menu.getSlot(slot).safeInsert(s.split(take));
-                        n -= take - rest.getCount();
-                        s.grow(rest.getCount());
-                        menu.getSlot(i).setChanged();
-                        if (!rest.isEmpty()) {
-                            return;
-                        }
                     }
                 }
             }
@@ -2318,8 +2661,10 @@ final class Works {
     }
 
     /** The same job without an end: waits for new work, defends itself, comes back to its spot. */
-    static Job repeat(String tool, JsonObject args, BlockPos spot, BlockPos chest) {
+    /** What it gained and has not stored yet is kept in "gains", also when another task comes in between. */
+    static Job repeat(String tool, JsonObject args, BlockPos spot, BlockPos chest, Map<String, Integer> gains) {
         Map<String, Integer> own = bag();
+        gains.forEach((i, n) -> own.computeIfPresent(i, (k, m) -> Math.max(0, m - n)));
         return new Job() {
             private Job child;
             /** walk, work or store */
@@ -2445,7 +2790,7 @@ final class Works {
                         Companion.log("repeat " + tool + ", round " + rounds + " -> " + Tools.cut(r, 160));
                         pause = 60;
                     }
-                } else if (part.equals("work") && r.matches("(?s).*(nothing ripe|nothing lies|no free place|no place within|fewer than two|nothing was biting|nobody sells|I cannot reach).*")) {
+                } else if (part.equals("work") && r.matches("(?s).*(nothing ripe|nothing lies|no free place|no place within|fewer than two|nothing was biting|nothing to smelt|nobody sells|I cannot reach).*")) {
                     pause = 400; // nothing to do at the moment
                 } else {
                     pause = troubles == 0 ? 100 : 1200;
@@ -2463,6 +2808,8 @@ final class Works {
 
             @Override
             public void cancel() {
+                gains.clear();
+                gains.putAll(gained());
                 if (child != null) {
                     child.cancel();
                     child = null;

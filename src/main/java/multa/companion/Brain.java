@@ -32,8 +32,8 @@ final class Brain {
             If someone only talks to you, just answer. If a request is unclear in a way that matters, ask one short question.
             Every result starts with ok or failed and ends with your state. After a failure read the reason and try something else; never repeat the same call three times. Never claim something that no result confirmed.
             Protection is built into your tools: you leave alone what players placed, what looks built, and everything close to a named place. If, and only if, the player explicitly asks you to break such blocks there, call the tool with asked=true. Chests and other blocks that hold things can never be broken, and players, pets and villagers can never be hurt. If a tool refuses, do not look for a way around it; tell the player.
-            Take from chests only what the task needs; "chop", "mine" or "gather" means out in the world. Use the tool that does the most in one call. Before a long task prepare first: enough tools for all of it, their material as spare, food, and free space in the bag. When you have no food, ask the players for some. Your note is your memory: keep what you learned and positions there.
-            Several things to do, one after the other? Write them down with task_list, then do them one by one and call task_done after each; the list brings you to the next one by itself. If the player adds something, write the list again with it; if they want something else instead, replace it; if they want you to stop, empty it. "Without stopping", "keep doing", "forever": use repeat, which goes on by itself until the player ends it. Guarding, following and repeating have no end, so they come last in a list.
+            Take from chests only what the task needs; "chop", "mine" or "gather" means out in the world. Use the tool that does the most in one call: every answer of yours costs money. If you already know the next calls, send them all together in one answer; they run in order. Never do slot by slot or block by block what one tool does in one call, and do not look again at what a result has just told you. Before a long task prepare first: enough tools for all of it, their material as spare, food, and free space in the bag. When you have no food, ask the players for some. Your note is your memory: keep what you learned and positions there.
+            Several things to do, one after the other? Write them down with task_list, then do them one by one and call task_done after each; the list brings you to the next one by itself. If the player adds something, write the list again with it; if they want something else instead, replace it; if they want you to stop, empty it. "Without stopping", "keep doing", "forever": use repeat, which goes on by itself until the player ends it. Guarding, following and repeating have no end, so they come last in a list, and they run by themselves once you have answered: never wait for them or watch them. Do not write down tasks such as "when the player says stop".
             If you are stuck, read the map: dig exactly the block in the way, or place a block at your own feet to get one higher, then go on.""";
 
     private static final HttpClient HTTP =
@@ -51,7 +51,10 @@ final class Brain {
         return Settings.dir.resolve(multa.name() + ".json");
     }
 
-    private record Call(String id, String name, JsonObject args, String problem) {}
+    /** "After" is the tool before it in the same answer: if that fails, what was built on it is not tried. */
+    private record Call(String id, String name, JsonObject args, String problem, String after) {}
+
+    private boolean lastFailed;
 
     /** One thing on the list. */
     static final class Task {
@@ -106,12 +109,17 @@ final class Brain {
         t.result = Tools.cut(result, 160);
         nudges = 0;
         turns = 1; // every task has its own number of steps
+        small = 0;
+        recent.clear();
         save();
         Companion.log("task " + t.state + ": " + t.what);
         return "ok: " + t.state + ". "
                 + (task() == null
                         ? "That was the last one. Your list:\n" + list() + "\nTell the player in one or two sentences how it went"
-                        : "Now do: " + task().what);
+                        : post != null && ordered
+                                ? "Left on your list: " + task().what
+                                        + ". Your standing order runs by itself only while you use no tools. If the rest has to wait for the player, answer now; the list is kept"
+                                : "Now do: " + task().what);
     }
 
     /** Something the player did not say but that needs a decision. Without a model it is only said in the chat. */
@@ -134,6 +142,8 @@ final class Brain {
     }
 
     private long lastEvent;
+    /** A standing order was given since the last message. */
+    private boolean ordered;
     private net.minecraft.core.BlockPos eventAt = net.minecraft.core.BlockPos.ZERO;
 
     String note = "";
@@ -180,6 +190,8 @@ final class Brain {
         orderTool = tool;
         orderArgs = args;
         postName = name;
+        report = "";
+        ordered = true;
         post = what;
         rest = 0;
     }
@@ -221,9 +233,21 @@ final class Brain {
 
     private void pauseDuty() {
         if (duty != null) {
+            report = duty.progress();
             duty.cancel();
             duty = null;
         }
+    }
+
+    private String report = "";
+
+    /** For the state after every call, so that it does not claim that something runs which does not. */
+    String post() {
+        String p = duty != null ? duty.progress() : report;
+        return post == null
+                ? ""
+                : "standing order: " + postName + " (" + (duty != null ? "running" : "paused while you use tools")
+                        + (p.isEmpty() ? ", nothing done yet" : ", " + p) + "); ";
     }
 
     boolean onDuty() {
@@ -288,10 +312,14 @@ final class Brain {
             inbox.add(who + ": " + Tools.cut(text, 600));
         }
         asked.add(who + ": " + Tools.cut(text, 300));
-        while (asked.size() > 6) {
+        while (asked.size() > 8) {
             asked.removeFirst();
         }
         lastEvent = 0;
+        ordered = false;
+        seen.clear();
+        small = waited = 0;
+        recent.clear();
         turns = 0;
         nudges = 0;
         misses = 0;
@@ -348,7 +376,8 @@ final class Brain {
     }
 
     void tick() {
-        if (job != null || !queue.isEmpty()) {
+        boolean waits = current != null && current.name.equals("wait"); // while it only waits, the standing order goes on
+        if (job != null && !waits || !queue.isEmpty()) {
             pauseDuty();
         } else { // also while the model is still thinking about an answer
             duty();
@@ -366,7 +395,9 @@ final class Brain {
                 return;
             }
             job = null;
-            Acts.still();
+            if (!waits || duty == null) {
+                Acts.still();
+            }
             if (current == null) {
                 if (!r.isEmpty()) {
                     Companion.log("direct: " + r);
@@ -385,6 +416,10 @@ final class Brain {
                 end("skipped because of a new message");
             } else if (current.problem != null) {
                 end(Job.FAILED + current.problem);
+            } else if (current.after != null && lastFailed && !current.after.equals(current.name)) {
+                end("skipped, because the call before it failed");
+            } else if (current.name.equals("wait") && ++waited > 2 && Settings.now.level <= 2) {
+                end(Job.FAILED + "you have waited twice already. Do not keep watching: finish with a short answer, the player tells you when there is more to do");
             } else {
                 job = Tools.start(current.name, current.args, Settings.now.level);
             }
@@ -398,6 +433,12 @@ final class Brain {
     }
 
     private net.minecraft.core.BlockPos mapped;
+    private final java.util.Map<String, Integer> seen = new java.util.HashMap<>();
+    private int small, waited;
+    private final Deque<Boolean> recent = new ArrayDeque<>();
+    private static final int MOST_SMALL = 25;
+    private static final String SMALL = "move_item|window|close_window|place|dig|move|turn|scan|look|use_block|find_item|map|press_button",
+            BIG = "mine|farm|plant|craft|get|smelt|build|clear|sort_chests|repair|fish|breed|trade|attack|explore|deliver|sleep|fetch_my_things|repeat|guard|follow";
 
     private void end(String result) {
         String line = current.name + current.args + " -> " + Tools.cut(result, 160);
@@ -413,8 +454,43 @@ final class Brain {
             calls.removeFirst();
         }
         Companion.log(current.name + current.args + " -> " + result);
+        // the same call with the same result, the same bag and the same place: nothing has changed, so it goes in a circle
+        int again = seen.merge(
+                line + multa.body.blockPosition() + Things.count(multa.body.getInventory().getNonEquipmentItems()), 1, Integer::sum);
+        boolean fine = Job.ok(result);
+        if (current.name.matches(SMALL)) {
+            small++;
+        } else if (fine && current.name.matches(BIG)) {
+            small = 0;
+        }
+        recent.add(fine);
+        if (recent.size() > 20) {
+            recent.removeFirst();
+        }
+        int failures = (int) recent.stream().filter(x -> !x).count();
+        boolean easy = Settings.now.level <= 2; // the harder levels are made of small steps
+        String hint = again >= 3
+                ? "\nYou are going in a circle: this is time " + again
+                        + " with exactly this call, this result and the same things in your bag. Use another tool, or tell the player what does not work."
+                : easy && small >= 10 && small % 5 == 0 && current.name.matches(SMALL)
+                        ? "\nThat were " + small
+                                + " small steps already, and each one costs money. Do not go on like this: craft, smelt, get, plant, farm, mine, clear, build, take, put and sort_chests do a whole job in one call, and place takes many positions. If none fits, tell the player what is missing. At "
+                                + MOST_SMALL + " you are stopped."
+                        : easy && !fine && failures >= 5 && failures % 2 == 1
+                                ? "\n" + failures + " of your last " + recent.size()
+                                        + " calls failed. This way does not work; use another tool or tell the player why it does not work."
+                                : "";
+        String halt = again >= 6
+                ? "I keep doing the same thing (" + current.name + ") and nothing changes, so I stop here. Tell me what to do differently."
+                : easy && failures >= 10
+                        ? "Half of what I try fails, so I stop before it gets expensive. The last problem: "
+                                + Tools.cut(result.replace(Job.FAILED, "").split("\n")[0], 160) + ". Say \"go on\" if I should keep trying."
+                        : easy && small >= MOST_SMALL
+                                ? "I have taken " + small + " small steps for this and have no better way, so I stop before it gets expensive. Say \"go on\" if I should continue."
+                                : null;
         same = !Job.ok(result) && line.equals(before) ? same + 1 : 0;
         before = line;
+        lastFailed = !Job.ok(result);
         told = current.name.equals("say") && Job.ok(result);
         misses = Job.ok(result) ? 0 : misses + 1;
         JsonObject m = message(
@@ -425,10 +501,23 @@ final class Brain {
                                 : misses >= 5
                                         ? "\nThat is " + misses
                                                 + " failures in a row. Stop trying and tell the player in one sentence what does not work."
-                                        : "")
+                                        : hint)
                         + "\n" + Tools.status());
         m.addProperty("tool_call_id", current.id);
         messages.add(m);
+        if (halt != null) {
+            Companion.log("stopped after " + turns + " steps: " + halt);
+            Talk.say(halt);
+            small = 0;
+            recent.clear();
+            queue.clear();
+            current = null;
+            shortening = planning = false;
+            messages = new JsonArray();
+            seen.clear();
+            save();
+            return;
+        }
         if (shortening) {
             rebuild();
         }
@@ -440,6 +529,12 @@ final class Brain {
         m.addProperty("role", role);
         m.addProperty("content", text);
         return m;
+    }
+
+    /** What was said before the newest messages, both sides. */
+    private String said() {
+        List<String> old = asked.subList(0, Math.max(0, asked.size() - inbox.size()));
+        return old.isEmpty() ? "" : "What was said last:\n" + String.join("\n", old) + "\n\n";
     }
 
     private String memory() {
@@ -497,13 +592,14 @@ final class Brain {
             return;
         }
         long now = System.currentTimeMillis();
-        if (messages.size() > 12 && now - lastUse > 600_000 && !inbox.isEmpty()) {
-            messages = new JsonArray(); // nothing is cached any more, so a short start is cheaper
+        long idle = now - lastUse;
+        if (!inbox.isEmpty() && (messages.size() > 12 && idle > 600_000 || tokens > 12_000 && idle > 120_000)) {
+            messages = new JsonArray(); // every call reads all of it again, so a new request starts short
         }
         boolean fresh = messages.isEmpty();
         if (!inbox.isEmpty()) {
             StringBuilder text = new StringBuilder(
-                    fresh ? memory() + "Now: " + Tools.look() + "\n\n" : Tools.status() + "\n" + Tools.bag() + "\n");
+                    fresh ? memory() + said() + "Now: " + Tools.look() + "\n\n" : Tools.status() + "\n" + Tools.bag() + "\n");
             if (!aside.isEmpty()) {
                 text.append("(Meanwhile: ").append(aside).append(")\n");
                 aside = "";
@@ -721,7 +817,7 @@ final class Brain {
         if (wanted.isEmpty()) {
             if (shortening) {
                 rebuild();
-                current = new Call("", "", new JsonObject(), null); // go on thinking
+                current = new Call("", "", new JsonObject(), null, null); // go on thinking
                 return;
             }
             messages.add(keep);
@@ -729,14 +825,17 @@ final class Brain {
                     && !(told && turns > 1)) { // some models say the same with the tool and again as the answer
                 Talk.say(text.isEmpty() ? "Done." : text);
             }
+            if (!text.isEmpty()) {
+                asked.add("you: " + Tools.cut(text, 300));
+            }
             multa.lastSaid = "";
-            if (task() != null && inbox.isEmpty() && !text.matches("(?s).*\\?\\W*")) { // a question waits for its answer
+            if (task() != null && !(post != null && ordered) && inbox.isEmpty() && !text.matches("(?s).*\\?\\W*")) { // a question waits for its answer
                 if (nudges++ < 2) {
                     messages.add(message(
                             "user",
                             "(No player wrote this. Your task list is not finished:\n" + list()
                                     + "\nIf the one marked now is done, call task_done; if it cannot be done, call it with failed=true; otherwise go on with it.)"));
-                    current = new Call("", "", new JsonObject(), null); // go on thinking
+                    current = new Call("", "", new JsonObject(), null, null); // go on thinking
                 } else {
                     Talk.say("I am not getting on with this: " + task().what + ". Tell me \"go on\" or give me something else.");
                     nudges = 0;
@@ -747,7 +846,8 @@ final class Brain {
             return;
         }
         JsonArray clean = new JsonArray();
-        for (int i = 0; i < Math.min(6, wanted.size()); i++) {
+        String before = null;
+        for (int i = 0; i < Math.min(12, wanted.size()); i++) {
             JsonObject c = wanted.get(i).getAsJsonObject(), f = c.getAsJsonObject("function");
             String
                     id =
@@ -775,7 +875,8 @@ final class Brain {
             c2.addProperty("type", "function");
             c2.add("function", f2);
             clean.add(c2);
-            queue.add(new Call(id, name, args, problem));
+            queue.add(new Call(id, name, args, problem, i == 0 ? null : before));
+            before = name;
         }
         keep.add("tool_calls", clean);
         messages.add(keep);

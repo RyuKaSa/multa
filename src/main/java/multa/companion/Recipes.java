@@ -224,6 +224,15 @@ final class Recipes {
         return best;
     }
 
+    /** What can be put into a furnace, and what comes out. */
+    static Map<String, String> smelts() {
+        Map<String, String> out = new HashMap<>();
+        WAYS.values().forEach(l -> l.stream()
+                .filter(Way::furnace)
+                .forEach(w -> w.parts().getFirst().forEach(i -> out.putIfAbsent(i, w.result()))));
+        return out;
+    }
+
     static List<Way> ways(String item) {
         return WAYS.getOrDefault(item, List.of());
     }

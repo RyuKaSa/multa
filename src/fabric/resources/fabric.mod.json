@@ -10,6 +10,6 @@
   "icon": "assets/multa/icon.png",
   "environment": "*",
   "mixins": ["multa.companion.mixins.json"],
-  "entrypoints": { "main": ["multa.companion.Companion"] },
-  "depends": { "fabricloader": ">=0.19.5", "minecraft": "26.3", "java": ">=25", "fabric-api": "*" }
+  "entrypoints": { "main": ["multa.companion.Platform"] },
+  "depends": { "fabricloader": ">=${loader}", "minecraft": "${minecraft}", "java": ">=25", "fabric-api": "*" }
 }

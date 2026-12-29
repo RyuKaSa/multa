@@ -15,11 +15,10 @@ import java.util.TreeMap;
 import java.util.UUID;
 import java.util.function.ObjDoubleConsumer;
 import java.util.function.ToDoubleFunction;
-import net.fabricmc.loader.api.FabricLoader;
 
 /** What can be set: settings for the whole game in config/multa, places and companions inside the world they belong to. */
 final class Settings {
-    static final Path CONFIG = FabricLoader.getInstance().getConfigDir().resolve("multa");
+    static final Path CONFIG = Platform.config().resolve("multa");
     /** The folder "multa" in the open world. */
     static Path dir;
 

@@ -35,6 +35,10 @@ import net.minecraft.world.level.block.state.BlockState;
 
 /** The rules that no model can talk its way around: what our player may break, hurt or set on fire. */
 public final class Guard {
+    /** By name, because not every version of the game has a constant for it. */
+    static final net.minecraft.tags.TagKey<net.minecraft.world.level.block.Block> SAPLINGS = net.minecraft.tags.TagKey.create(
+            net.minecraft.core.registries.Registries.BLOCK, net.minecraft.resources.Identifier.withDefaultNamespace("saplings"));
+
     private static final Map<String, LongOpenHashSet> PEOPLE = new HashMap<>(), OWN = new HashMap<>();
     private static boolean changed;
     /** True only during a right click on a ripe crop: a harvest mod then takes the fruit and leaves the plant. */
@@ -244,12 +248,12 @@ public final class Guard {
                 || s.is(BlockTags.DIRT)
                 || s.is(BlockTags.SAND)
                 || s.is(BlockTags.GRASS_BLOCKS)
-                || s.is(BlockTags.ORES)
+                || Things.id(s).matches(".*_ore|ancient_debris")
                 || s.is(BlockTags.LEAVES) && !s.getValueOrElse(LeavesBlock.PERSISTENT, false)
                 || s.is(BlockTags.FLOWERS)
                 || s.is(BlockTags.SMALL_FLOWERS)
                 || s.is(BlockTags.CROPS)
-                || s.is(BlockTags.SAPLINGS)
+                || s.is(SAPLINGS)
                 || s.is(BlockTags.ICE)
                 || s.is(BlockTags.MUD)
                 || s.is(BlockTags.MOSS_BLOCKS)

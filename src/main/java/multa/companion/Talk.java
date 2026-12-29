@@ -19,13 +19,9 @@ import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
-import net.fabricmc.fabric.api.event.Event;
-import net.fabricmc.fabric.api.message.v1.ServerMessageEvents;
 import net.minecraft.ChatFormatting;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
-import net.minecraft.commands.SharedSuggestionProvider;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.ClickEvent;
 import net.minecraft.network.chat.Component;
@@ -265,7 +261,7 @@ public final class Talk {
     private static LiteralArgumentBuilder<CommandSourceStack> command(
             String word, String use, String about, boolean forAdmin) {
         HELP.add(new Help("/multa " + word + (use.isEmpty() ? "" : " " + use), about, forAdmin));
-        return Commands.literal(word).requires(s -> !forAdmin || admin(s));
+        return forAdmin ? Game.shownTo(Commands.literal(word), Talk::admin) : Commands.literal(word);
     }
 
     private interface What {
@@ -321,7 +317,7 @@ public final class Talk {
     }
 
     private static RequiredArgumentBuilder<CommandSourceStack, Integer> number() {
-        return Commands.argument("number", IntegerArgumentType.integer(1));
+        return Commands.argument("number", Game.whole(1));
     }
 
     private static final What STATUS = c -> {
@@ -341,45 +337,41 @@ public final class Talk {
                         + " tokens (shortened at 70%)");
     };
 
-    static void register() {
-        // before every other mod, so that none of them gets to see a key
-        var first = Identifier.fromNamespaceAndPath("multa", "first");
-        ServerMessageEvents.ALLOW_CHAT_MESSAGE.addPhaseOrdering(first, Event.DEFAULT_PHASE);
-        ServerMessageEvents.ALLOW_CHAT_MESSAGE.register(
-                first, (message, sender, bound) -> Body.ours(sender) || Keys.pass(sender, message.signedContent()));
-        ServerMessageEvents.CHAT_MESSAGE.register((message, sender, bound) -> {
-            if (!Body.ours(sender)) {
-                Companion.later(
-                        1,
-                        () -> chat(
-                                sender, message.signedContent())); // first everybody sees the question, then the answer
-            }
-        });
-        CommandRegistrationCallback.EVENT.register((dispatcher, access, kind) -> {
-            HELP.clear();
-            LiteralArgumentBuilder<CommandSourceStack> root = Commands.literal("multa");
-            if (Integer.getInteger("multa.people", 0) > 0) { // only for tests: chat of players without a client
-                root.then(Commands.literal("test-chat")
-                        .then(Commands.argument("text", StringArgumentType.greedyString())
-                                .executes(open(c -> {
-                                    ServerPlayer p = c.getSource().getPlayer();
-                                    String text = StringArgumentType.getString(c, "text");
-                                    if (Keys.pass(p, text)) {
-                                        Companion.LOG.info(
-                                                "[test-chat] <{}> {}",
-                                                p.getGameProfile().name(),
-                                                text);
-                                        Companion.later(1, () -> chat(p, text));
-                                    }
-                                }))));
-            }
-            everybody(root);
-            forAdmins(root);
-            dispatcher.register(root.executes(
-                    c -> c.getSource().getPlayer() != null && mine(c.getSource().getPlayer()) == null
-                            ? help(c)
-                            : own(false, false, STATUS).run(c)));
-        });
+    /** Before every other mod, so that none of them gets to see a key: may this message be shown to everybody? */
+    static boolean allow(ServerPlayer sender, String text) {
+        return Body.ours(sender) || Keys.pass(sender, text);
+    }
+
+    static void said(ServerPlayer sender, String text) {
+        if (!Body.ours(sender)) {
+            Companion.later(1, () -> chat(sender, text)); // first everybody sees the question, then the answer
+        }
+    }
+
+    static void commands(com.mojang.brigadier.CommandDispatcher<CommandSourceStack> dispatcher) {
+        HELP.clear();
+        LiteralArgumentBuilder<CommandSourceStack> root = Commands.literal("multa");
+        if (Integer.getInteger("multa.people", 0) > 0) { // only for tests: chat of players without a client
+            root.then(Commands.literal("test-chat")
+                    .then(Commands.argument("text", Game.text())
+                            .executes(open(c -> {
+                                ServerPlayer p = c.getSource().getPlayer();
+                                String text = StringArgumentType.getString(c, "text");
+                                if (Keys.pass(p, text)) {
+                                    Companion.LOG.info(
+                                            "[test-chat] <{}> {}",
+                                            p.getGameProfile().name(),
+                                            text);
+                                    Companion.later(1, () -> chat(p, text));
+                                }
+                            }))));
+        }
+        everybody(root);
+        forAdmins(root);
+        dispatcher.register(root.executes(
+                c -> c.getSource().getPlayer() != null && mine(c.getSource().getPlayer()) == null
+                        ? help(c)
+                        : own(false, false, STATUS).run(c)));
     }
 
     static void spawn(ServerPlayer p) {
@@ -451,7 +443,7 @@ public final class Talk {
                                     : "at " + Things.at(m.body.blockPosition()) + ", doing " + m.brain.doing())));
         })));
         root.then(command("ask", "<text>", "talk to it without the others reading your question", false)
-                .then(Commands.argument("text", StringArgumentType.greedyString())
+                .then(Commands.argument("text", Game.text())
                         .executes(open(c -> {
                             String text = StringArgumentType.getString(c, "text");
                             if (c.getSource().getPlayer() != null) {
@@ -534,7 +526,7 @@ public final class Talk {
                             }
                         })))));
         root.then(command("limit", "<dollars a day>", "the most your private key may spend a day", false)
-                .then(Commands.argument("dollars", DoubleArgumentType.doubleArg(0, 1000))
+                .then(Commands.argument("dollars", Game.number(0, 1000))
                         .executes(open(c -> person(c, p -> {
                             Settings.now.limits.put(p.getUUID().toString(), DoubleArgumentType.getDouble(c, "dollars"));
                             Settings.save();
@@ -572,7 +564,7 @@ public final class Talk {
                 .executes(open(c -> tell(c, Usage.server().toArray(String[]::new)))));
         root.then(command("log", "[lines]", "its last calls and their results", false)
                 .executes(own(false, false, c -> log(c, 8)))
-                .then(Commands.argument("lines", IntegerArgumentType.integer(1, 50))
+                .then(Commands.argument("lines", Game.whole(1, 50))
                         .executes(own(false, false, c -> log(c, IntegerArgumentType.getInteger(c, "lines"))))));
         root.then(command("note", "", "the note it wrote for itself", false)
                 .executes(own(
@@ -622,10 +614,9 @@ public final class Talk {
 
     private static void forAdmins(LiteralArgumentBuilder<CommandSourceStack> root) {
         root.then(command("set", "<rule> <value>", "change a rule at once; /multa rules lists them", true)
-                .then(Commands.argument("rule", StringArgumentType.word())
-                        .suggests((c, b) -> SharedSuggestionProvider.suggest(
-                                Settings.RULES.stream().map(Settings.Rule::name), b))
-                        .then(Commands.argument("value", StringArgumentType.word())
+                .then(Commands.argument("rule", Game.word())
+                        .suggests(Game.offer(() -> Settings.RULES.stream().map(Settings.Rule::name)))
+                        .then(Commands.argument("value", Game.word())
                                 .executes(admins(c -> {
                                     String n = StringArgumentType.getString(c, "rule");
                                     Settings.Rule r = Settings.RULES.stream()
@@ -643,12 +634,12 @@ public final class Talk {
                         "name and protect the spot where you stand, change how far, or forget it",
                         true)
                 .then(Commands.literal("add")
-                        .then(Commands.argument("name", StringArgumentType.word())
+                        .then(Commands.argument("name", Game.word())
                                 .executes(admins(c -> place(c, Settings.now.radius)))
-                                .then(Commands.argument("radius", IntegerArgumentType.integer(0, 1000))
+                                .then(Commands.argument("radius", Game.whole(0, 1000))
                                         .executes(admins(c -> place(c, IntegerArgumentType.getInteger(c, "radius")))))))
                 .then(Commands.literal("radius")
-                        .then(places().then(Commands.argument("radius", IntegerArgumentType.integer(0, 1000))
+                        .then(places().then(Commands.argument("radius", Game.whole(0, 1000))
                                 .executes(admins(c -> {
                                     String n = StringArgumentType.getString(c, "name");
                                     Settings.Place p = Settings.world.places.get(n);
@@ -671,8 +662,8 @@ public final class Talk {
                 })))));
         root.then(command(
                         "budget", "<dollars a day> <dollars a month>", "they stop thinking when this is used up", true)
-                .then(Commands.argument("day", DoubleArgumentType.doubleArg(0, 1000))
-                        .then(Commands.argument("month", DoubleArgumentType.doubleArg(0, 10000))
+                .then(Commands.argument("day", Game.number(0, 1000))
+                        .then(Commands.argument("month", Game.number(0, 10000))
                                 .executes(admins(c -> {
                                     Settings.now.dollarsPerDay = DoubleArgumentType.getDouble(c, "day");
                                     Settings.now.dollarsPerMonth = DoubleArgumentType.getDouble(c, "month");
@@ -686,7 +677,7 @@ public final class Talk {
                                                     + " a month, all multas together.");
                                 })))));
         root.then(command("model", "<name>", "which model they use, as written on openrouter.ai", true)
-                .then(Commands.argument("name", StringArgumentType.greedyString())
+                .then(Commands.argument("name", Game.text())
                         .executes(admins(c -> {
                             stopAll();
                             Settings.now.model =
@@ -700,11 +691,11 @@ public final class Talk {
                         "<address>",
                         "where the model runs, if not on OpenRouter; any address that speaks the OpenAI format",
                         true)
-                .then(Commands.argument("url", StringArgumentType.greedyString())
+                .then(Commands.argument("url", Game.text())
                         .executes(admins(c -> url(
                                 c, StringArgumentType.getString(c, "url").trim().replaceAll("/+$", ""))))));
         root.then(command("level", "<1-5>", "1 = whole jobs, the easiest; 5 = bare hands, the hardest", true)
-                .then(Commands.argument("level", IntegerArgumentType.integer(1, 5))
+                .then(Commands.argument("level", Game.whole(1, 5))
                         .executes(admins(c -> {
                             stopAll();
                             Settings.now.level = IntegerArgumentType.getInteger(c, "level");
@@ -719,7 +710,7 @@ public final class Talk {
                                                             .toList()));
                         }))));
         root.then(command("window", "<tokens>", "how long a conversation may get; it is shortened at 70%", true)
-                .then(Commands.argument("tokens", IntegerArgumentType.integer(8000, 1000000))
+                .then(Commands.argument("tokens", Game.whole(8000, 1000000))
                         .executes(admins(c -> {
                             Settings.now.context = IntegerArgumentType.getInteger(c, "tokens");
                             Settings.save();
@@ -736,7 +727,7 @@ public final class Talk {
                                 ? "All operators are admins of multa."
                                 : "Admins of multa: " + String.join(", ", Settings.now.admins))))
                 .then(Commands.literal("add")
-                        .then(Commands.argument("player", StringArgumentType.word())
+                        .then(Commands.argument("player", Game.word())
                                 .executes(admins(c -> {
                                     ServerPlayer p = c.getSource().getPlayer();
                                     for (String n : p == null
@@ -751,7 +742,7 @@ public final class Talk {
                                     adminsChanged(c);
                                 }))))
                 .then(Commands.literal("remove")
-                        .then(Commands.argument("player", StringArgumentType.word())
+                        .then(Commands.argument("player", Game.word())
                                 .executes(admins(c -> {
                                     Settings.now.admins.removeIf(
                                             StringArgumentType.getString(c, "player")::equalsIgnoreCase);
@@ -762,19 +753,18 @@ public final class Talk {
                         "<tool> <json>",
                         "let your multa run one tool directly, without the model and for free",
                         true)
-                .then(Commands.argument("tool", StringArgumentType.word())
+                .then(Commands.argument("tool", Game.word())
                         .executes(admins(
                                 c -> own(true, true, x -> direct(x, "{}")).run(c)))
-                        .then(Commands.argument("json", StringArgumentType.greedyString())
+                        .then(Commands.argument("json", Game.text())
                                 .executes(admins(c -> own(
                                                 true, true, x -> direct(x, StringArgumentType.getString(x, "json")))
                                         .run(c))))));
     }
 
     private static RequiredArgumentBuilder<CommandSourceStack, String> places() {
-        return Commands.argument("name", StringArgumentType.word())
-                .suggests((c, b) ->
-                        net.minecraft.commands.SharedSuggestionProvider.suggest(Settings.world.places.keySet(), b));
+        return Commands.argument("name", Game.word())
+                .suggests(Game.offer(() -> Settings.world.places.keySet().stream()));
     }
 
     private static void adminsChanged(CommandContext<CommandSourceStack> c) {

@@ -385,8 +385,8 @@ final class Tools {
                 "equip",
                 "1234",
                 "Take something into your hand or put armour on.",
-                a -> now(equip(item(a))),
-                "item string! the item");
+                a -> now(item(a).matches("armou?r|best|best_armou?r|all") ? armour() : equip(item(a))),
+                "item string! the item; or armor to put on the best you have, everything at once");
         tool(
                 "drop",
                 "1234",
@@ -618,6 +618,40 @@ final class Tools {
                 "tool string! " + REPEATS.replace("|", ", "),
                 "args object the arguments for that tool, for example {\"crop\": \"sugar_cane\"}",
                 "chest string \"x y z\" of the chest for the harvest, if the player wants it stored; else it stays in the bag until that is full");
+        tool(
+                "stop_job",
+                "12345",
+                "End what you are doing right now, when the player wants that. Your task list and standing order stay; use task_list and off_duty for those.",
+                a -> now("ok: stopped"));
+        tool(
+                "use_on",
+                "12",
+                "Use an item on creatures nearby, one after the other, in one call: shears on sheep (wool), a bucket or bowl on cows (milk, stew), dye on sheep, a name tag, food for a hurt pet, a saddle.",
+                a -> Works.useOn(text(a, "creature", ""), item(a), number(a, "count", 0, 0, 64)),
+                "creature string! for example sheep",
+                "item string! what to use, for example shears",
+                "count int on how many; else all within 24 blocks that it works on");
+        tool(
+                "enchant",
+                "12",
+                "Enchant an item from your bag at an enchanting table nearby, in one call. Takes the best choice that your experience and lapis allow. Books work too.",
+                a -> Works.enchant(item(a), number(a, "choice", 3, 1, 3)),
+                "item string! for example diamond_pickaxe",
+                "choice int 1 to 3: the highest choice to take, 3 is the best and dearest");
+        tool(
+                "brew",
+                "12",
+                "Brew potions at a brewing stand nearby, all steps in one call: fills the bottles at water, puts everything in, waits and takes them out. Takes the ingredients from the bag or known chests. Name them in order, nearly always nether_wart first: nether_wart,sugar is swiftness; then blaze_powder strength, glistering_melon_slice healing, ghast_tear regeneration, magma_cream fire resistance, golden_carrot night vision, pufferfish water breathing, rabbit_foot leaping, phantom_membrane slow falling, spider_eye poison. At the end redstone makes it longer, glowstone_dust stronger, gunpowder a splash potion.",
+                a -> Works.brew(List.of(text(a, "ingredients", "").split("\\s*[,;]\\s*")), number(a, "count", 3, 1, 3)),
+                "ingredients string! in order, for example nether_wart,sugar,redstone",
+                "count int how many bottles, 1 to 3");
+        tool(
+                "light_up",
+                "12",
+                "Put torches on every dark spot around you, in the right distances, so that no monsters appear. Takes torches from the bag, or makes them.",
+                a -> Works.light(number(a, "radius", 16, 4, 32), number(a, "count", 64, 1, 128)),
+                "radius int 4 to 32",
+                "count int the most torches to use");
         tool(
                 "off_duty",
                 "12",
@@ -1268,6 +1302,29 @@ final class Tools {
                         ? "; the result slot now shows "
                                 + (out.isEmpty() ? "nothing" : out.getCount() + " " + Things.id(out))
                         : Settings.now.level <= 2 ? ". " + window().substring(4) : "");
+    }
+
+    /** Puts on whatever is better than what it wears. */
+    private static String armour() {
+        List<String> order = List.of("leather", "golden", "chainmail", "copper", "turtle", "iron", "diamond", "netherite");
+        java.util.function.ToIntFunction<ItemStack> worth =
+                s -> s.isEmpty() ? -1 : order.indexOf(Things.id(s).replaceAll("_.*", "")) * 10 + s.getEnchantments().size();
+        List<String> on = new ArrayList<>();
+        for (var slot : List.of(net.minecraft.world.entity.EquipmentSlot.HEAD, net.minecraft.world.entity.EquipmentSlot.CHEST,
+                net.minecraft.world.entity.EquipmentSlot.LEGS, net.minecraft.world.entity.EquipmentSlot.FEET)) {
+            ItemStack best = Acts.me().getInventory().getNonEquipmentItems().stream()
+                    .filter(s -> s.get(DataComponents.EQUIPPABLE) != null && s.get(DataComponents.EQUIPPABLE).slot() == slot
+                            && order.contains(Things.id(s).replaceAll("_.*", "")))
+                    .max(java.util.Comparator.comparingInt(worth))
+                    .orElse(ItemStack.EMPTY);
+            if (!best.isEmpty() && worth.applyAsInt(best) > worth.applyAsInt(Acts.me().getItemBySlot(slot))) {
+                String id = Things.id(best);
+                if (Job.ok(equip(id))) {
+                    on.add(id);
+                }
+            }
+        }
+        return on.isEmpty() ? "ok: nothing in the bag is better than what you wear" : "ok: put on " + String.join(", ", on);
     }
 
     private static String equip(String item) {

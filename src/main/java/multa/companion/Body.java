@@ -14,7 +14,6 @@ import net.minecraft.server.level.ClientInformation;
 import net.minecraft.server.level.ParticleStatus;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
-import net.minecraft.server.network.CommonListenerCookie;
 import net.minecraft.server.players.NameAndId;
 import net.minecraft.stats.Stats;
 import net.minecraft.util.ProblemReporter;
@@ -44,6 +43,7 @@ public final class Body extends ServerPlayer {
     private static final class Nowhere extends net.minecraft.network.Connection {
         Nowhere() {
             super(PacketFlow.SERVERBOUND);
+            Platform.connect(this);
         }
 
         @Override
@@ -102,7 +102,7 @@ public final class Body extends ServerPlayer {
                 body.snapTo(top.getX() + 0.5, top.getY(), top.getZ() + 0.5, 0, 0);
             }
             server.getPlayerList()
-                    .placeNewPlayer(new Nowhere(), body, new CommonListenerCookie(profile, 0, info, false));
+                    .placeNewPlayer(new Nowhere(), body, Game.cookie(profile, info));
             return body;
         }
     }

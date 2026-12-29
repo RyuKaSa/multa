@@ -20,7 +20,6 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.FluidTags;
-import net.minecraft.util.Prediction;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.animal.Animal;
@@ -339,7 +338,7 @@ final class Works {
                                 Acts.click(menu.getResultSlot().index, 0, ContainerInput.PICKUP);
                                 ItemStack got = menu.getCarried();
                                 menu.setCarried(ItemStack.EMPTY);
-                                Acts.me().getInventory().placeItemBackInInventory(got, Prediction.PREDICTED);
+                                Game.giveBack(Acts.me(), got);
                                 made += n;
                                 return Job.pause(3);
                             }
@@ -1791,14 +1790,51 @@ final class Works {
             private Acts.Walk walk;
             private int lost;
             private BlockPos aimed;
+            /** 0: has not seen them here, 1: has, 2: they went through a portal and it goes after them. */
+            private int portal, through;
+
+            private BlockPos left, gate;
 
             @Override
             public String tick() {
                 ServerPlayer p = player(name);
+                if (p != null && p.level() != Acts.level() && portal != 0 && through++ < 600) { // through the same portal
+                    if (portal == 1) {
+                        portal = 2;
+                        if (walk != null) {
+                            walk.cancel();
+                        }
+                        BlockPos near = find(s -> Things.id(s).matches("nether_portal|end_portal"), 32, 200).stream()
+                                .filter(b -> b.closerThan(left, 8))
+                                .min(java.util.Comparator.comparingDouble(b -> b.distSqr(left)))
+                                .orElse(null);
+                        gate = near;
+                        walk = near == null ? null : new Acts.Walk(b -> b.distSqr(near) <= 2.1, b -> Acts.Walk.flat(b, near), false, "the portal");
+                    }
+                    if (gate != null) {
+                        if (walk != null) {
+                            String r = walk.tick();
+                            walk = r == null ? walk : null;
+                            gate = r == null || Job.ok(r) ? gate : null;
+                        } else {
+                            Vec3 to = Vec3.atBottomCenterOf(gate);
+                            boolean in = Math.hypot(to.x - Acts.me().getX(), to.z - Acts.me().getZ()) < 0.25;
+                            Acts.face(to.add(0, 1.5, 0));
+                            Acts.me().zza = in ? 0 : 0.5F;
+                        }
+                        return null;
+                    }
+                }
                 if (p == null || p.level() != Acts.level()) {
                     Acts.still();
                     return FAILED + (p == null ? name + " is not on the server" : name + " is in another dimension");
                 }
+                left = p.blockPosition();
+                through = 0;
+                if (portal == 2) {
+                    walk = null;
+                }
+                portal = 1;
                 if (time++ > seconds * 20 && seconds > 0) {
                     cancel();
                     return "ok: followed " + name + " for " + seconds + " seconds";
@@ -1888,7 +1924,7 @@ final class Works {
                 ItemStack part = Acts.me().getInventory().removeItem(i, Math.min(count, s.getCount()));
                 count -= part.getCount();
                 out.merge(Things.id(part), part.getCount(), Integer::sum);
-                Acts.me().drop(part, true, Prediction.PREDICTED);
+                Game.drop(Acts.me(), part);
             }
         }
         return Things.list(out);
@@ -2167,6 +2203,374 @@ final class Works {
             @Override
             public String progress() {
                 return "harvesting, " + done + " plants";
+            }
+        };
+    }
+
+    /** The same item on one creature after the other. */
+    static Job useOn(String kind, String item, int count) {
+        return new Job.Script() {
+            private final Set<Integer> done = new HashSet<>();
+            private final Map<String, Integer> before = bag();
+            private LivingEntity at;
+            private int used;
+
+            private boolean fits(LivingEntity e) {
+                return !(e instanceof net.minecraft.world.entity.player.Player)
+                        && !done.contains(e.getId())
+                        && (!item.equals("shears") || !(e instanceof net.minecraft.world.entity.Shearable s) || s.readyForShearing())
+                        && (!item.equals("bucket") || !e.isBaby());
+            }
+
+            @Override
+            Job next() {
+                if (at != null) {
+                    LivingEntity e = at;
+                    at = null;
+                    done.add(e.getId());
+                    if (Job.ok(last) && Acts.touches(e) && Acts.hold(s -> Things.id(s).equals(item))) {
+                        var middle = e.getBoundingBox().getCenter();
+                        Acts.face(middle);
+                        boolean ok = Acts.me().interactOn(e, InteractionHand.MAIN_HAND, middle).consumesAction();
+                        Acts.swing();
+                        used += ok ? 1 : 0;
+                        return ok && item.equals("shears") ? Acts.gather(6) : Job.pause(6);
+                    }
+                    return Job.pause(1);
+                }
+                if (used == 0 && Acts.slot(s -> Things.id(s).equals(item)) < 0) {
+                    return fail("no " + item + " in the bag");
+                }
+                List<LivingEntity> all = near(kind, 24);
+                at = count > 0 && used >= count || Acts.slot(s -> Things.id(s).equals(item)) < 0
+                        ? null
+                        : all.stream().filter(this::fits).findFirst().orElse(null);
+                if (at == null) {
+                    Map<String, Integer> got = bag();
+                    before.forEach((i, n) -> got.computeIfPresent(i, (k, m) -> m > n ? m - n : null));
+                    return used > 0
+                            ? done("ok: used " + item + " on " + used + " " + kind + (got.isEmpty() ? "" : "; you got " + Things.list(got)))
+                            : fail(all.isEmpty() ? "no " + kind + " within 24 blocks" : item + " did nothing on the " + kind + " here (sheep need time until their wool is back, only cows give milk)");
+                }
+                return Acts.Walk.to(at);
+            }
+
+            @Override
+            public String progress() {
+                return "using " + item + " on " + kind + ", " + used + " done";
+            }
+        };
+    }
+
+    static Job enchant(String item, int most) {
+        return new Job.Script() {
+            private int step;
+            private BlockPos table;
+
+            private String back(String why) {
+                if (Acts.me().containerMenu instanceof net.minecraft.world.inventory.EnchantmentMenu) {
+                    Acts.click(0, 0, ContainerInput.QUICK_MOVE);
+                    Acts.click(1, 0, ContainerInput.QUICK_MOVE);
+                }
+                Acts.me().closeContainer();
+                return why;
+            }
+
+            @Override
+            Job next() {
+                switch (step++) {
+                    case 0 -> {
+                        ItemStack s = Acts.me().getInventory().getNonEquipmentItems().stream().filter(i -> Things.id(i).equals(item)).findFirst().orElse(ItemStack.EMPTY);
+                        if (s.isEmpty()) {
+                            return fail("no " + item + " in the bag");
+                        }
+                        if (!s.isEnchantable()) {
+                            return fail(s.isEnchanted() ? "the " + item + " is enchanted already" : item + " cannot be enchanted");
+                        }
+                        table = find(b -> Things.id(b).equals("enchanting_table"), 24, 1).stream().findFirst().orElse(null);
+                        if (table == null) {
+                            return fail("no enchanting table within 24 blocks");
+                        }
+                        if (Acts.me().experienceLevel < 1) {
+                            return fail("you have no experience levels; killing monsters, mining ores and smelting bring some");
+                        }
+                        if (Acts.have("lapis_lazuli") >= 3) {
+                            return Job.pause(1);
+                        }
+                        Get g = new Get("lapis_lazuli", 3, Set.of());
+                        g.stored = true;
+                        return g;
+                    }
+                    case 1 -> {
+                        return Acts.have("lapis_lazuli") < 1 ? fail("no lapis lazuli in the bag or in known chests") : Acts.open(table);
+                    }
+                    case 2 -> {
+                        if (!(Acts.me().containerMenu instanceof net.minecraft.world.inventory.EnchantmentMenu menu)) {
+                            return fail("the enchanting table did not open: " + last);
+                        }
+                        for (String what : List.of(item, "lapis_lazuli")) {
+                            for (int i = 2; i < menu.slots.size(); i++) {
+                                if (Things.id(menu.getSlot(i).getItem()).equals(what)) {
+                                    Acts.click(i, 0, ContainerInput.QUICK_MOVE);
+                                    break;
+                                }
+                            }
+                        }
+                        return Job.pause(12);
+                    }
+                    case 3 -> {
+                        if (!(Acts.me().containerMenu instanceof net.minecraft.world.inventory.EnchantmentMenu menu)) {
+                            return fail("the enchanting table closed");
+                        }
+                        int had = Acts.me().experienceLevel;
+                        for (int c = most - 1; c >= 0; c--) {
+                            if (menu.costs[c] > 0 && had >= menu.costs[c] && menu.getSlot(1).getItem().getCount() > c && menu.clickMenuButton(Acts.me(), c)) {
+                                String r = Tools.describe(menu.getSlot(0).getItem());
+                                return done(back("ok: " + r + "; it cost " + (had - Acts.me().experienceLevel) + " levels, you have " + Acts.me().experienceLevel + " left"));
+                            }
+                        }
+                        return fail(back("not possible: the choices cost " + menu.costs[0] + ", " + menu.costs[1] + " and " + menu.costs[2]
+                                + " levels (0 means there is none; bookshelves around the table give better ones), and you have " + had));
+                    }
+                    default -> {
+                        return fail("could not enchant it");
+                    }
+                }
+            }
+
+            @Override
+            public void cancel() {
+                super.cancel();
+                back("");
+            }
+
+            @Override
+            public String progress() {
+                return "enchanting " + item;
+            }
+        };
+    }
+
+    static Job brew(List<String> wish, int count) {
+        List<String> parts = wish.stream().map(Things::clean).filter(s -> !s.isEmpty()).toList();
+        return new Job.Script() {
+            private final List<String> fetch = new ArrayList<>();
+            private BlockPos stand, water;
+            private int step, part, wait, bottles, tries;
+
+            private int potions() {
+                return Acts.have("potion");
+            }
+
+            /** One piece from the bag into a slot of the stand. */
+            private boolean put(net.minecraft.world.inventory.AbstractContainerMenu menu, String what, int to) {
+                for (int i = 5; i < menu.slots.size(); i++) {
+                    if (Things.id(menu.getSlot(i).getItem()).equals(what)) {
+                        Acts.click(i, 0, ContainerInput.PICKUP);
+                        Acts.click(to, 1, ContainerInput.PICKUP);
+                        Acts.click(i, 0, ContainerInput.PICKUP);
+                        return Things.id(menu.getSlot(to).getItem()).equals(what);
+                    }
+                }
+                return false;
+            }
+
+            private String out() {
+                var menu = Acts.me().containerMenu;
+                List<String> got = new ArrayList<>();
+                if (menu instanceof net.minecraft.world.inventory.BrewingStandMenu) {
+                    for (int i = 0; i < 4; i++) {
+                        ItemStack s = menu.getSlot(i).getItem();
+                        if (!s.isEmpty()) {
+                            if (i < 3) {
+                                got.add(s.getHoverName().getString());
+                            }
+                            Acts.click(i, 0, ContainerInput.QUICK_MOVE);
+                        }
+                    }
+                }
+                Acts.me().closeContainer();
+                return got.isEmpty() ? "nothing" : got.size() + " " + String.join(", ", new java.util.TreeSet<>(got));
+            }
+
+            @Override
+            Job next() {
+                if (step == 0) {
+                    if (parts.isEmpty()) {
+                        return fail("name the ingredients in order");
+                    }
+                    stand = find(b -> Things.id(b).equals("brewing_stand"), 24, 1).stream().findFirst().orElse(null);
+                    if (stand == null) {
+                        return fail("no brewing stand within 24 blocks");
+                    }
+                    fetch.addAll(parts);
+                    fetch.add("blaze_powder");
+                    step = 1;
+                }
+                if (step == 1) { // from the chests
+                    while (part < fetch.size()) {
+                        String what = fetch.get(part++);
+                        int need = java.util.Collections.frequency(fetch, what);
+                        if (Acts.have(what) < need) {
+                            Get g = new Get(what, need, Set.of());
+                            g.stored = true;
+                            return g;
+                        }
+                    }
+                    for (String what : parts) {
+                        if (Acts.have(what) == 0) {
+                            return fail("no " + what + " in the bag or in known chests");
+                        }
+                    }
+                    step = 2;
+                    if (potions() + Acts.have("glass_bottle") < count) {
+                        Get g = new Get("glass_bottle", count - potions(), Set.of());
+                        g.stored = true;
+                        return g;
+                    }
+                }
+                if (step == 2) { // water into the bottles
+                    if (potions() < count && Acts.have("glass_bottle") > 0 && tries++ < 12) {
+                        if (water == null) {
+                            water = find(s -> Things.id(s).equals("water") && s.getFluidState().isSource(), 32, 4000).stream()
+                                    .filter(p -> Acts.level().getBlockState(p.above()).isAir())
+                                    .findFirst()
+                                    .orElse(null);
+                            if (water == null) {
+                                return potions() > 0 ? skip() : fail("no water within 32 blocks to fill the bottles");
+                            }
+                            return Acts.Walk.near(water, 2, false);
+                        }
+                        Acts.hold(s -> Things.id(s).equals("glass_bottle"));
+                        Acts.face(net.minecraft.world.phys.Vec3.atCenterOf(water).add(0, 0.3, 0));
+                        Acts.me().gameMode.useItem(Acts.me(), Acts.level(), Acts.me().getMainHandItem(), InteractionHand.MAIN_HAND);
+                        return Job.pause(5);
+                    }
+                    if (potions() == 0) {
+                        return fail(Acts.have("glass_bottle") == 0 ? "no glass bottles or potions in the bag or in known chests" : "could not fill the bottles at the water");
+                    }
+                    step = 3;
+                    return Acts.open(stand);
+                }
+                if (step == 3) {
+                    if (!(Acts.me().containerMenu instanceof net.minecraft.world.inventory.BrewingStandMenu menu)) {
+                        return fail("the brewing stand did not open: " + last);
+                    }
+                    for (int i = 0; i < 4; i++) { // what lies in it from before
+                        if (menu.getSlot(i).hasItem()) {
+                            Acts.click(i, 0, ContainerInput.QUICK_MOVE);
+                        }
+                    }
+                    for (int i = 0; i < count; i++) {
+                        bottles += put(menu, "potion", i) ? 1 : 0;
+                    }
+                    if (menu.getFuel() == 0 && !menu.getSlot(4).hasItem() && !put(menu, "blaze_powder", 4)) {
+                        return fail("no blaze powder as fuel for the stand; you took back " + out());
+                    }
+                    part = 0;
+                    step = 4;
+                }
+                if (!(Acts.me().containerMenu instanceof net.minecraft.world.inventory.BrewingStandMenu menu)) {
+                    return fail("the brewing stand was closed while it was brewing");
+                }
+                if (wait > 0) {
+                    boolean busy = menu.getBrewingTicks() > 0;
+                    if (busy && wait++ < 60 || !busy && menu.getSlot(3).hasItem() && wait++ < 4) {
+                        return Job.pause(10);
+                    }
+                    if (menu.getSlot(3).hasItem()) {
+                        return fail(parts.get(part - 1) + " does nothing with these bottles; you have " + out());
+                    }
+                    wait = 0;
+                }
+                if (part == parts.size()) {
+                    return done("ok: brewed " + out());
+                }
+                if (!put(menu, parts.get(part++), 3)) {
+                    return fail(parts.get(part - 1) + " cannot go into a brewing stand; you have " + out());
+                }
+                wait = 1;
+                return Job.pause(10);
+            }
+
+            private Job skip() {
+                tries = 99;
+                return Job.pause(1);
+            }
+
+            @Override
+            public String progress() {
+                return "brewing" + (step < 4 ? ", getting things ready" : ", step " + part + " of " + parts.size());
+            }
+        };
+    }
+
+    static Job light(int radius, int most) {
+        return new Job.Script() {
+            private final Set<BlockPos> bad = new HashSet<>();
+            private final BlockPos middle = here();
+            private BlockPos at;
+            private int set, rows;
+            private boolean made;
+            private String why = "";
+
+            private boolean dark(BlockPos p) {
+                return !bad.contains(p)
+                        && Acts.level().getBrightness(net.minecraft.world.level.LightLayer.BLOCK, p) == 0
+                        && Acts.level().getBlockState(p).isAir()
+                        && Acts.level().getBlockState(p.above()).isAir()
+                        && Acts.level().getBlockState(p.below()).isFaceSturdy(Acts.level(), p.below(), Direction.UP)
+                        && !Things.id(Acts.level().getBlockState(p.below())).matches("farmland|.*_bed|.*chest|barrel|.*furnace|.*path");
+            }
+
+            @Override
+            Job next() {
+                if (at != null) {
+                    String r = Job.ok(last) ? Acts.place(at, s -> Things.id(s).equals("torch")) : last;
+                    if (Job.ok(r)) {
+                        set++;
+                        rows = 0;
+                    } else {
+                        why = r.replace(FAILED, "");
+                        BlockPos lost = at;
+                        BlockPos.betweenClosed(lost.offset(-3, -1, -3), lost.offset(3, 1, 3)).forEach(p -> bad.add(p.immutable()));
+                        rows++;
+                    }
+                    at = null;
+                    return Job.pause(6);
+                }
+                BlockPos best = null;
+                double least = Double.MAX_VALUE;
+                if (set < most && rows < 12) {
+                    for (BlockPos p : BlockPos.betweenClosed(middle.offset(-radius, -5, -radius), middle.offset(radius, 5, radius))) {
+                        double d = p.distSqr(here());
+                        if (d < least && dark(p)) {
+                            least = d;
+                            best = p.immutable();
+                        }
+                    }
+                }
+                if (best == null) {
+                    return set > 0
+                            ? done("ok: set " + set + " torches" + (rows >= 12 || !bad.isEmpty() ? "; some dark spots cannot be reached" : set >= most ? "" : "; no dark spot is left within " + radius + " blocks"))
+                            : bad.isEmpty() ? done("ok: it is light everywhere already within " + radius + " blocks") : fail("could not set any: " + why);
+                }
+                if (Acts.have("torch") == 0) {
+                    if (made || Acts.have("coal") + Acts.have("charcoal") == 0) {
+                        return set > 0 ? done("ok: set " + set + " torches, then there were no more; it is still dark at " + Things.at(best))
+                                : fail("no torches in the bag, and nothing to make them from (coal or charcoal and sticks)");
+                    }
+                    made = true;
+                    return make("torch", 0);
+                }
+                made = false;
+                at = best;
+                return Acts.reach(best, false);
+            }
+
+            @Override
+            public String progress() {
+                return "lighting up, " + set + " torches set";
             }
         };
     }

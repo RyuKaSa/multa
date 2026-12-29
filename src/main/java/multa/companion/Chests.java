@@ -22,7 +22,6 @@ import net.minecraft.world.level.block.ChestBlock;
 import net.minecraft.world.level.block.ShulkerBoxBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.entity.SignBlockEntity;
-import net.minecraft.world.level.block.entity.SignTextSlot;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.ChestType;
 import net.minecraft.world.level.chunk.LevelChunk;
@@ -108,7 +107,7 @@ final class Chests {
             for (Direction d : Direction.values()) {
                 if (Acts.level().getBlockEntity(p.relative(d)) instanceof SignBlockEntity sign) {
                     StringBuilder text = new StringBuilder();
-                    for (var line : sign.getText(SignTextSlot.FRONT).getMessages(false)) {
+                    for (var line : Game.front(sign).getMessages(false)) {
                         text.append(line.getString()).append(' ');
                     }
                     if (!text.toString().isBlank()) {

@@ -1,6 +1,6 @@
 # multa
 
-A companion player for everyone, in solo worlds and on servers (Fabric, Minecraft 26.3). New here? [First steps](GUIDE.md)
+A companion player for everyone, in solo worlds and on servers: Fabric and NeoForge, Minecraft 26.1.2, 26.2, 26.3 and 26.4.1. New here? [First steps](GUIDE.md)
 
 You bring it with `/multa spawn` and talk to it in the chat:
 
@@ -12,8 +12,8 @@ multa is a real player in the world, made by the server itself: no second accoun
 
 ## Installing
 
-- Download `multa-….jar` from the [releases](https://github.com/RyuKaSa/multa/releases/latest).
-- Put it and [Fabric API](https://modrinth.com/mod/fabric-api) into the `mods` folder of your game (solo) or of the server. **Other players need nothing.**
+- Download the jar for your Minecraft version and your loader from the [releases](https://github.com/RyuKaSa/multa/releases/latest), for example `multa-1.5.0+26.3-fabric.jar`.
+- Put it (on Fabric also [Fabric API](https://modrinth.com/mod/fabric-api)) into the `mods` folder of your game (solo) or of the server. **Other players need nothing.**
 - **A key is optional.** Without one, multa understands simple English orders. With one it understands any sentence and plans longer tasks. The mod is set up for [OpenRouter](https://openrouter.ai). Any address that speaks the OpenAI chat format works, also a free model on your own computer (`/multa url`).
 
 ## First steps
@@ -21,7 +21,7 @@ multa is a real player in the world, made by the server itself: no second accoun
 1. `/multa spawn` brings your multa, or a Multa Bell: craft it from 5 gold ingots, a stick and an iron nugget, then right-click. Sneak and right-click sends it away.
 2. It asks if this is its home. If you say yes, it comes back there after dying, and it protects the place.
 3. Write `multa, …` in the chat. If there are several, use the number: `multa-2, come here`.
-4. `multa stop` stops it at once. `/multa despawn` sends it away. It comes back where it left, with everything it had.
+4. You can talk to it while it works. With a key it keeps working and answers, and only changes its job if you want that. `multa stop` stops it at once. `/multa despawn` sends it away. It comes back where it left, with everything it had.
 5. To talk to it freely, type `/multa key`.
 
 ## Simple orders, without a key
@@ -73,7 +73,9 @@ multa is a real player in the world, made by the server itself: no second accoun
 
 ## Building
 
-With Java 25: `./gradlew build` (on Windows `gradlew build`). The mod is then in `build/libs`.
+With Java 25: `./gradlew build` (on Windows `gradlew build`) makes the Fabric jar for the version in `gradle.properties`. For another one: `./gradlew build -Pmc=26.4.1 -Ploader=neoforge`. The jars are in `build/libs`.
+
+Nearly all code is shared. `src/fabric` and `src/neoforge` hold what differs between the loaders, `src/mc-…` what differs between the versions of the game, and `versions.properties` lists the versions.
 
 ## Licence
 

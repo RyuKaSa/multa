@@ -1,0 +1,9 @@
+plugins { id 'net.neoforged.moddev' version "${moddev_version}" }
+apply from: "$rootDir/common.gradle"
+
+neoForge {
+    enable {
+        version = project.ext.neoforgeVersion
+        disableRecompilation = true
+    }
+}

@@ -1,0 +1,30 @@
+modLoader = "javafml"
+loaderVersion = "[1,)"
+license = "MIT"
+issueTrackerURL = "https://github.com/RyuKaSa/multa/issues"
+
+[[mods]]
+modId = "multa"
+version = "${version}"
+displayName = "multa"
+authors = "RyuKaSa"
+displayURL = "https://github.com/RyuKaSa/multa"
+logoFile = "assets/multa/icon.png"
+description = "A companion player for everyone. Give it orders in the chat: it gathers, crafts, sorts, farms, builds and guards. Simple orders work at once; with a key for a language model you can talk to it freely. Only the host needs the mod."
+
+[[mixins]]
+config = "multa.companion.mixins.json"
+
+[[dependencies.multa]]
+modId = "neoforge"
+type = "required"
+versionRange = "[${neoforge},)"
+ordering = "NONE"
+side = "BOTH"
+
+[[dependencies.multa]]
+modId = "minecraft"
+type = "required"
+versionRange = "${minecraftRange}"
+ordering = "NONE"
+side = "BOTH"

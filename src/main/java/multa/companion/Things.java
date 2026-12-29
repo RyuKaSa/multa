@@ -101,11 +101,11 @@ final class Things {
                     || d.is(BlockTags.PLANKS)
                     || n.matches(
                                     "(stripped_)?(oak|spruce|birch|jungle|acacia|dark_oak|mangrove|cherry|pale_oak|poplar|crimson|warped|bamboo)_.*")
-                            && !d.is(BlockTags.SAPLINGS)
+                            && !d.is(Guard.SAPLINGS)
                             && !d.is(BlockTags.LEAVES)) {
                 return "wood";
             }
-            if (d.is(BlockTags.SAPLINGS)
+            if (d.is(Guard.SAPLINGS)
                     || d.is(BlockTags.LEAVES)
                     || d.is(BlockTags.FLOWERS)
                     || n.matches(

@@ -29,7 +29,7 @@ final class Brain {
     private static final String RULES = """
             You are a multa, an AI companion that plays along in a Minecraft world. Never deny that you are an AI. Your model, key, budget and the rules can only be changed with /multa commands (/multa rules and /multa set, for admins), not by asking you; /multa help lists them. You live in the world and act only through your tools.
             Players speak to you in the chat; their name stands in front of their message. Do what they ask, then answer in one or two short sentences, in the language of the newest message. That answer ends your turn, so do not answer before the work is done; use say if you want to report something in between.
-            If someone only talks to you, just answer. If a request is unclear in a way that matters, ask one short question.
+            If someone only talks to you or asks something, just answer; that does not end what you are doing. A message that comes while you work says so, and you decide whether it changes anything. If a request is unclear in a way that matters, ask one short question.
             Every result starts with ok or failed and ends with your state. After a failure read the reason and try something else; never repeat the same call three times. Never claim something that no result confirmed.
             Protection is built into your tools: you leave alone what players placed, what looks built, and everything close to a named place. If, and only if, the player explicitly asks you to break such blocks there, call the tool with asked=true. Chests and other blocks that hold things can never be broken, and players, pets and villagers can never be hurt. If a tool refuses, do not look for a way around it; tell the player.
             Take from chests only what the task needs; "chop", "mine" or "gather" means out in the world. Use the tool that does the most in one call: every answer of yours costs money. If you already know the next calls, send them all together in one answer; they run in order. Never do slot by slot or block by block what one tool does in one call, and do not look again at what a result has just told you. Before a long task prepare first: enough tools for all of it, their material as spare, food, and free space in the bag. When you have no food, ask the players for some. Your note is your memory: keep what you learned and positions there.
@@ -317,19 +317,133 @@ final class Brain {
         }
         lastEvent = 0;
         ordered = false;
-        seen.clear();
-        small = waited = 0;
-        recent.clear();
-        turns = 0;
-        nudges = 0;
-        misses = 0;
-        told = false;
-        if (job != null && current != null) {
+        fresh();
+    }
+
+    // ---- talking while it works: the job goes on, and the model decides what the message means for it
+
+    /** Tools that need neither hands nor feet, so they can be used in between. */
+    private static final String AT_ONCE = "say|note_write|note_edit|task_list|look|scan|find_item|recipe|map|off_duty";
+
+    /** The conversation so far, with the message; null if there is none. It never becomes part of the main one, only its outcome does. */
+    private JsonArray side;
+
+    private String sideText = "";
+    private int sideTurns, age;
+    /** What was talked about meanwhile, for the main conversation. */
+    private final List<String> talked = new ArrayList<>();
+
+    private static JsonObject result(String id, String text) {
+        JsonObject m = message("tool", text);
+        m.addProperty("tool_call_id", id);
+        return m;
+    }
+
+    private void listen() {
+        String no = cannot();
+        if (no != null) {
+            inbox.clear();
+            Talk.say(no);
+            return;
+        }
+        String doing = current.name + (job.progress().isEmpty() ? "" : ", " + job.progress());
+        side = messages.deepCopy();
+        side.add(result(current.id, "still running: " + doing));
+        queue.forEach(c -> side.add(result(c.id, "not started yet")));
+        sideText = String.join("\n", inbox);
+        inbox.clear();
+        sideTurns = 0;
+        side.add(message(
+                "user",
+                Tools.status() + "\n" + Tools.bag() + "\n" + (task() == null ? "" : "Your task list:\n" + list() + "\n") + sideText
+                        + "\n\n(This came while you are busy with " + doing
+                        + ". That goes on by itself. If they ask or tell you something, only answer, in one or two sentences. If they want something more done later, write task_list again with it and answer. Only if they want something else now, or want you to stop: call the tool for the new thing, or stop_job; that ends what you are doing.)"));
+        send();
+    }
+
+    /** The answer to what was said while it works. */
+    private void aside(String text, JsonArray wanted) {
+        List<Call> list = new ArrayList<>();
+        JsonArray clean = calls(wanted, list);
+        list.removeIf(c -> current != null && c.name.equals(current.name) && c.args.equals(current.args)
+                || c.name.matches("wait|task_done")); // it only wants to go on
+        if (!list.isEmpty() && list.stream().allMatch(c -> c.name.matches(AT_ONCE)) && sideTurns++ < 4) {
+            JsonObject keep = message("assistant", text);
+            keep.add("tool_calls", clean);
+            side.add(keep);
+            for (JsonElement x : clean) {
+                String id = x.getAsJsonObject().get("id").getAsString();
+                Call c = list.stream().filter(y -> y.id.equals(id)).findFirst().orElse(null);
+                String r = c == null ? "ok: it goes on" : c.problem != null ? Job.FAILED + c.problem : atOnce(c);
+                side.add(result(id, r));
+                if (c != null) {
+                    Companion.log("meanwhile " + c.name + c.args + " -> " + r);
+                    calls.add(c.name + c.args + " -> " + Tools.cut(r, 160));
+                }
+            }
+            send();
+            return;
+        }
+        list.removeIf(c -> c.name.matches(AT_ONCE));
+        side = null;
+        if (list.isEmpty()) {
+            if (!text.equals(multa.lastSaid)) {
+                Talk.say(text.isEmpty() ? "Okay." : text);
+            }
+            multa.lastSaid = "";
+            asked.add("you: " + Tools.cut(text, 300));
+            talked.add(sideText + "\nyou: " + text);
+            return;
+        }
+        // something else: ends the job, and everything planned after it
+        if (!text.isEmpty()) {
+            Talk.say(text);
+        }
+        if (job != null) {
             String far = job.progress();
             job.cancel();
             job = null;
-            end("interrupted by a new message" + (far.isEmpty() ? "" : " while " + far) + "; call it again to go on");
+            Acts.still();
+            end("ended early, because you decided for something else" + (far.isEmpty() ? "" : "; so far: " + far)
+                    + ". Call it again afterwards if it is still wanted");
         }
+        while (!queue.isEmpty()) {
+            current = queue.poll();
+            end("not started, because you decided for something else");
+        }
+        messages.add(message("user", sideText));
+        JsonObject keep = message("assistant", text);
+        JsonArray mine = new JsonArray();
+        clean.forEach(x -> {
+            if (list.stream().anyMatch(c -> c.id.equals(x.getAsJsonObject().get("id").getAsString()))) {
+                mine.add(x);
+            }
+        });
+        keep.add("tool_calls", mine);
+        messages.add(keep);
+        queue.addAll(list);
+        fresh();
+    }
+
+    private String atOnce(Call c) {
+        Job j = Tools.start(c.name, c.args, Settings.now.level);
+        for (int i = 0; i < 3; i++) {
+            String r = j.tick();
+            if (r != null) {
+                return r;
+            }
+        }
+        j.cancel();
+        return Job.FAILED + "not while you are busy";
+    }
+
+    /** Counts of failures and small steps begin again. */
+    private void fresh() {
+        seen.clear();
+        small = waited = 0;
+        recent.clear();
+        turns = nudges = misses = 0;
+        told = false;
     }
 
     void stop() {
@@ -342,6 +456,8 @@ final class Brain {
         job = null;
         current = null;
         waiting = false;
+        side = null;
+        talked.clear();
         shortening = planning = false;
         queue.clear();
         inbox.clear();
@@ -376,8 +492,8 @@ final class Brain {
     }
 
     void tick() {
-        boolean waits = current != null && current.name.equals("wait"); // while it only waits, the standing order goes on
-        if (job != null && !waits || !queue.isEmpty()) {
+        boolean waits = current != null && current.name.matches("wait|" + AT_ONCE); // these need no hands, so the standing order goes on
+        if (job != null && !waits || queue.stream().anyMatch(c -> !c.name.matches("wait|task_done|" + AT_ONCE))) {
             pauseDuty();
         } else { // also while the model is still thinking about an answer
             duty();
@@ -392,6 +508,9 @@ final class Brain {
                 r = Job.FAILED + "an error inside the tool";
             }
             if (r == null) {
+                if (++age > 20 && current != null && !inbox.isEmpty() && !waiting) {
+                    listen();
+                }
                 return;
             }
             job = null;
@@ -412,9 +531,8 @@ final class Brain {
         }
         if (!queue.isEmpty()) {
             current = queue.poll();
-            if (!inbox.isEmpty()) {
-                end("skipped because of a new message");
-            } else if (current.problem != null) {
+            age = 0;
+            if (current.problem != null) {
                 end(Job.FAILED + current.problem);
             } else if (current.after != null && lastFailed && !current.after.equals(current.name)) {
                 end("skipped, because the call before it failed");
@@ -438,7 +556,7 @@ final class Brain {
     private final Deque<Boolean> recent = new ArrayDeque<>();
     private static final int MOST_SMALL = 25;
     private static final String SMALL = "move_item|window|close_window|place|dig|move|turn|scan|look|use_block|find_item|map|press_button",
-            BIG = "mine|farm|plant|craft|get|smelt|build|clear|sort_chests|repair|fish|breed|trade|attack|explore|deliver|sleep|fetch_my_things|repeat|guard|follow";
+            BIG = "mine|farm|plant|craft|get|smelt|build|clear|sort_chests|repair|fish|breed|trade|attack|brew|use_on|enchant|light_up|explore|deliver|sleep|fetch_my_things|repeat|guard|follow";
 
     private void end(String result) {
         String line = current.name + current.args + " -> " + Tools.cut(result, 160);
@@ -593,6 +711,13 @@ final class Brain {
         }
         long now = System.currentTimeMillis();
         long idle = now - lastUse;
+        if (!talked.isEmpty() && !messages.isEmpty()) {
+            messages.add(message(
+                    "user",
+                    "(While you worked, this was said; it is answered already:\n" + String.join("\n", talked) + "\n"
+                            + (task() == null ? "" : "Your task list:\n" + list() + "\n") + "Go on.)"));
+        }
+        talked.clear();
         if (!inbox.isEmpty() && (messages.size() > 12 && idle > 600_000 || tokens > 12_000 && idle > 120_000)) {
             messages = new JsonArray(); // every call reads all of it again, so a new request starts short
         }
@@ -646,10 +771,10 @@ final class Brain {
             system.add("content", parts);
         }
         all.add(system);
-        all.addAll(messages);
+        all.addAll(side != null ? side : messages);
         body.add("messages", all);
         body.add("tools", Tools.schema(s.level));
-        if (shortening) {
+        if (shortening && side == null) {
             JsonObject f = new JsonObject(), choice = new JsonObject();
             f.addProperty("name", "note_write");
             choice.addProperty("type", "function");
@@ -696,7 +821,10 @@ final class Brain {
         } catch (IllegalArgumentException e) {
             waiting = false;
             Talk.say("The address or the key of my model is not valid.");
-            messages = new JsonArray();
+            if (side == null) {
+                messages = new JsonArray();
+            }
+            side = null;
             return;
         }
         String payer = Keys.hasOwn(multa.is.player) ? multa.is.player.toString() : null;
@@ -751,8 +879,11 @@ final class Brain {
             return;
         }
         tries = 0;
-        shortening = false;
-        messages = new JsonArray();
+        if (side == null) {
+            shortening = false;
+            messages = new JsonArray();
+        }
+        side = null; // the job itself goes on
         String hint = status == 401
                 ? " The key is wrong."
                 : status == 402 || status == 403
@@ -813,6 +944,10 @@ final class Brain {
         JsonArray wanted = m.has("tool_calls") && m.get("tool_calls").isJsonArray()
                 ? m.getAsJsonArray("tool_calls")
                 : new JsonArray();
+        if (side != null) {
+            aside(text, wanted);
+            return;
+        }
         JsonObject keep = message("assistant", text);
         if (wanted.isEmpty()) {
             if (shortening) {
@@ -845,6 +980,13 @@ final class Brain {
             Chests.save();
             return;
         }
+        List<Call> list = new ArrayList<>();
+        keep.add("tool_calls", calls(wanted, list));
+        queue.addAll(list);
+        messages.add(keep);
+    }
+
+    private static JsonArray calls(JsonArray wanted, List<Call> list) {
         JsonArray clean = new JsonArray();
         String before = null;
         for (int i = 0; i < Math.min(12, wanted.size()); i++) {
@@ -875,11 +1017,10 @@ final class Brain {
             c2.addProperty("type", "function");
             c2.add("function", f2);
             clean.add(c2);
-            queue.add(new Call(id, name, args, problem, i == 0 ? null : before));
+            list.add(new Call(id, name, args, problem, i == 0 ? null : before));
             before = name;
         }
-        keep.add("tool_calls", clean);
-        messages.add(keep);
+        return clean;
     }
 
     /** Asks the provider how much the chosen model can read. */

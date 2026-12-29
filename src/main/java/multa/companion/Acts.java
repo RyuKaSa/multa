@@ -22,7 +22,6 @@ import net.minecraft.world.inventory.ContainerInput;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
-import net.minecraft.world.item.component.SwingAnimation;
 import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.block.DoorBlock;
 import net.minecraft.world.level.block.FenceGateBlock;
@@ -51,12 +50,12 @@ final class Acts {
 
     static void turn(float yaw, float pitch) {
         me().setYRot(Mth.wrapDegrees(yaw));
-        me().setXRot(Mth.clamp(pitch, -90, 90));
+        me().setXRot(Math.clamp(pitch, -90F, 90F));
         me().setYHeadRot(me().getYRot());
     }
 
     static void swing() {
-        me().swing(InteractionHand.MAIN_HAND, SwingAnimation.DEFAULT, false);
+        Game.swing(me());
     }
 
     static void still() {
@@ -537,7 +536,7 @@ final class Acts {
         for (var s : me().inventoryMenu.slots) {
             if (s.container instanceof net.minecraft.world.inventory.CraftingContainer && s.hasItem()) {
                 ItemStack i = s.remove(64);
-                me().getInventory().placeItemBackInInventory(i, net.minecraft.util.Prediction.PREDICTED);
+                Game.giveBack(me(), i);
             }
         }
     }

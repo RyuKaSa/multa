@@ -1,0 +1,27 @@
+// what both loaders share: the sources, the version, the name of the jar
+def all = new Properties()
+file("$rootDir/versions.properties").withInputStream { all.load(it) }
+def row = all.getProperty(mc)
+if (row == null) throw new GradleException("no version $mc in versions.properties; there are ${all.keySet()}")
+def (names, fabricApi, neoforge, fabricLoader, range, neoRange) = row.split(/\|/)*.trim()
+ext.fabricApi = fabricApi
+ext.neoforgeVersion = neoforge
+ext.fabricLoader = fabricLoader
+def loader = project.name
+
+layout.buildDirectory = file("$rootDir/build/$loader-$mc")
+sourceSets.main {
+    java.srcDirs = ["$rootDir/src/main/java", "$rootDir/src/$loader/java", "$rootDir/src/mc-$names/java"]
+    resources.srcDirs = ["$rootDir/src/main/resources", "$rootDir/src/$loader/resources"]
+}
+def values = [version: "$version+$mc".toString(), minecraft: range, minecraftRange: neoRange, neoforge: neoforge, loader: fabricLoader]
+processResources {
+    inputs.properties values
+    filesMatching(['fabric.mod.json', 'META-INF/neoforge.mods.toml']) { expand values }
+}
+tasks.withType(JavaCompile).configureEach { it.options.release = 25 }
+jar {
+    archiveFileName = "multa-$version+$mc-${loader}.jar"
+    destinationDirectory = file("$rootDir/build/libs")
+    from("$rootDir/LICENSE")
+}

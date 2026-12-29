@@ -9,21 +9,20 @@ import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
-import net.fabricmc.api.ModInitializer;
-import net.fabricmc.fabric.api.entity.event.v1.ServerPlayerEvents;
-import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
-import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
-import net.fabricmc.fabric.api.event.player.PlayerBlockBreakEvents;
-import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.core.BlockPos;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.storage.LevelResource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /** Ties everything together: starting, stopping and the clock. */
-public final class Companion implements ModInitializer {
+final class Companion {
     static final Logger LOG = LoggerFactory.getLogger("multa");
-    private static final Path FILE = FabricLoader.getInstance().getGameDir().resolve("logs/multa.log");
+    private static final Path FILE = Platform.game().resolve("logs/multa.log");
 
     static MinecraftServer server;
 
@@ -32,49 +31,46 @@ public final class Companion implements ModInitializer {
     private static final List<Later> LATER = new ArrayList<>();
     private static int ticks;
 
-    @Override
-    public void onInitialize() {
-        Settings.load();
-        Talk.register();
-        Bell.register();
-        ServerLifecycleEvents.SERVER_STARTING.register(
-                s -> { // in a solo game this happens for every world that is opened
-                    server = s;
-                    LATER.clear();
-                    Settings.open(s.getWorldPath(LevelResource.ROOT).resolve("multa"));
-                    Guard.load();
-                    Chests.load();
-                    Usage.load();
-                    Multa.open();
-                });
-        ServerLifecycleEvents.SERVER_STARTED.register(s -> {
-            Recipes.load();
-            Brain.learnWindow();
-            for (int i = 1;
-                    i <= Integer.getInteger("multa.people", 0);
-                    i++) { // only for tests: players without a client
-                Body.person(s, "Person" + i);
-            }
-            Multa.comeBack();
-        });
-        ServerLifecycleEvents.SERVER_STOPPING.register(s -> {
-            Multa.close();
-            Guard.save();
-        });
-        ServerLifecycleEvents.AFTER_SAVE.register((s, flush, force) -> Guard.save());
-        ServerTickEvents.END_SERVER_TICK.register(s -> tick());
-        ServerPlayerEvents.LEAVE.register(Board::gone);
-        ServerPlayerEvents.LEAVE.register(Keys::gone);
-        // the last word: whatever a tool tries, a protected block stays
-        PlayerBlockBreakEvents.BEFORE.register((level, player, pos, state, entity) ->
-                !Body.ours(player) || Guard.harvesting && Works.ripe(state) || Guard.refuses(level, pos) == null);
+    /** The loader calls these; see Platform. */
+    static void opening(MinecraftServer s) { // in a solo game this happens for every world that is opened
+        server = s;
+        LATER.clear();
+        Settings.open(s.getWorldPath(LevelResource.ROOT).resolve("multa"));
+        Guard.load();
+        Chests.load();
+        Usage.load();
+        Multa.open();
+    }
+
+    static void opened(MinecraftServer s) {
+        Recipes.load();
+        Brain.learnWindow();
+        for (int i = 1; i <= Integer.getInteger("multa.people", 0); i++) { // only for tests: players without a client
+            Body.person(s, "Person" + i);
+        }
+        Multa.comeBack();
+    }
+
+    static void closing() {
+        Multa.close();
+        Guard.save();
+    }
+
+    static void left(ServerPlayer p) {
+        Board.gone(p);
+        Keys.gone(p);
+    }
+
+    /** The last word: whatever a tool tries, a protected block stays. */
+    static boolean mayBreak(Player player, Level level, BlockPos pos, BlockState state) {
+        return !Body.ours(player) || Guard.harvesting && Works.ripe(state) || Guard.refuses(level, pos) == null;
     }
 
     static void later(int in, Runnable what) {
         LATER.add(new Later(ticks + in, what));
     }
 
-    private static void tick() {
+    static void tick() {
         ticks++;
         for (Later l : List.copyOf(LATER)) {
             if (l.tick <= ticks) {

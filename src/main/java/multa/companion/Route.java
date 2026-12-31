@@ -21,7 +21,6 @@ import net.minecraft.world.level.block.FallingBlock;
 import net.minecraft.world.level.block.FenceGateBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
-import net.minecraft.world.level.block.state.properties.Half;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.phys.shapes.VoxelShape;
 
@@ -39,6 +38,8 @@ final class Route {
     private final boolean digs;
     /** The hard way: also digs what drops nothing by hand, and sets blocks under itself, up to so many. */
     private final boolean bare;
+    /** It takes away again what it sets, so it may do that at protected places too. */
+    boolean tidies;
     /** How many blocks it may set down on the way. */
     int blocks;
     /** How deep it may jump down: three blocks do no harm, more only when there is no other way. */
@@ -71,6 +72,7 @@ final class Route {
         open.add(first);
         best.defaultReturnValue(Double.NaN);
         best.put(start.asLong(), 0);
+        homes.addAll(homes(level));
         cells.defaultReturnValue(0);
     }
 
@@ -220,15 +222,8 @@ final class Route {
                 || s.getBlock() instanceof FenceGateBlock;
     }
 
-    /** A wooden trapdoor in the way of the head, or of the feet when it hangs in the upper half. */
-    static boolean flap(BlockState s, boolean feet) {
-        return s.is(BlockTags.WOODEN_TRAPDOORS)
-                && !s.getValue(BlockStateProperties.OPEN)
-                && !(feet && s.getValue(BlockStateProperties.HALF) == Half.BOTTOM);
-    }
-
     // What is known about a kind of block. Asked once for each kind instead of at every step.
-    private static final int HURTS = 1, OPENS = 2, FLAP = 4, WATER = 8, LAVA = 16, CLIMB = 32, BUBBLE = 64, EMPTY = 128, LOW = 256, FLOOR = 512, RUBBLE = 1024;
+    private static final int HURTS = 1, OPENS = 2, FLAP = 4, WATER = 8, LAVA = 16, CLIMB = 32, BUBBLE = 64, EMPTY = 128, LOW = 256, FLOOR = 512, RUBBLE = 1024, ODD = 1 << 11, SOIL = 1 << 19, TALL = 1 << 20;
     // what is known about a place, besides: always two bits, asked and yes
     private static final int KNOWN = 1 << 12, NEAR = 1 << 13, SCULK = 1 << 15, CAVE = 1 << 17;
     private static final Reference2IntOpenHashMap<BlockState> KINDS = new Reference2IntOpenHashMap<>();
@@ -247,13 +242,18 @@ final class Route {
         VoxelShape shape = s.getCollisionShape(level, p);
         boolean opens = opens(s), hurts = hurts(s);
         double top = shape.isEmpty() ? 0 : shape.max(Direction.Axis.Y);
+        boolean slim = !shape.isEmpty() && !net.minecraft.world.phys.shapes.Shapes.joinIsNotEmpty(shape, CORE, net.minecraft.world.phys.shapes.BooleanOp.AND); // it hangs at the side, like the plate of an open trapdoor
+        boolean plain = shape.isEmpty() || top >= 0.87 && top <= 1 && shape.min(Direction.Axis.Y) < 0.01 && shape.toAabbs().size() == 1 && shape.bounds().getXsize() > 0.99 && shape.bounds().getZsize() > 0.99;
         k = (hurts ? HURTS : 0) | (opens ? OPENS : 0)
                 | (s.is(BlockTags.WOODEN_TRAPDOORS) ? FLAP : 0)
                 | (s.getFluidState().is(FluidTags.WATER) ? WATER : 0)
                 | (s.getFluidState().is(FluidTags.LAVA) ? LAVA : 0)
                 | (s.is(BlockTags.CLIMBABLE) ? CLIMB : 0)
                 | (s.is(Blocks.BUBBLE_COLUMN) ? BUBBLE : 0)
-                | (shape.isEmpty() ? EMPTY : top <= 0.51 ? LOW : 0)
+                | (shape.isEmpty() || slim ? EMPTY : top <= 0.51 ? LOW : 0)
+                | (plain || opens ? 0 : ODD)
+                | (s.is(Blocks.FARMLAND) ? SOIL : 0)
+                | (top > 1.01 ? TALL : 0)
                 | (!shape.isEmpty() && !opens && top > 0.51 && top <= 1.0 && carries(shape) && !s.is(Blocks.MAGMA_BLOCK) && !hurts ? FLOOR : 0)
                 | (Things.id(s).matches("stone|dirt|grass_block|deepslate|granite|diorite|andesite|tuff|cobblestone|netherrack|coarse_dirt|cobbled_deepslate|blackstone|basalt") ? RUBBLE : 0);
         if (!s.getBlock().hasDynamicShape()) {
@@ -263,6 +263,111 @@ final class Route {
     }
 
     private static final VoxelShape MIDDLE = net.minecraft.world.phys.shapes.Shapes.box(0.2, 0.51, 0.2, 0.8, 1, 0.8);
+
+    private static final VoxelShape CORE = net.minecraft.world.phys.shapes.Shapes.box(0.2, 0, 0.2, 0.8, 1, 0.8);
+
+    /** How high the feet are when it stands in this cell: on a slab in it, or on what lies below. */
+    static double height(ServerLevel level, BlockPos p) {
+        int k = kind(level, p);
+        if ((k & (WATER | CLIMB)) != 0) {
+            return p.getY();
+        }
+        VoxelShape in = (k & LOW) != 0 ? state(level, p).getCollisionShape(level, p) : null;
+        if (in != null && !in.isEmpty()) {
+            BlockPos b = p.below(); // a carpet on a fence: the fence is higher than the carpet
+            return p.getY() + Math.max(in.max(Direction.Axis.Y), (kind(level, b) & TALL) != 0 ? state(level, b).getCollisionShape(level, b).max(Direction.Axis.Y) - 1 : 0);
+        }
+        BlockPos b = p.below();
+        VoxelShape under = (kind(level, b) & FLOOR) != 0 ? state(level, b).getCollisionShape(level, b) : null;
+        return under == null || under.isEmpty() ? p.getY() : b.getY() + under.max(Direction.Axis.Y);
+    }
+
+    private static boolean turns(BlockState s) {
+        return s.getBlock() instanceof net.minecraft.world.level.block.TrapDoorBlock && !s.is(Blocks.IRON_TRAPDOOR);
+    }
+
+    /**
+     * What a body bumps into on this one step, measured with the real shapes: null if it cannot get through, else the trapdoors that have to
+     * be turned for it, mostly none. What it would dig on the way does not count.
+     */
+    static List<BlockPos> bumps(ServerLevel level, BlockPos p, BlockPos q, boolean digs) {
+        double a = height(level, p), b = height(level, q), top = Math.max(a, b);
+        boolean swims = wet(level, p) || (kind(level, p) & CLIMB) != 0;
+        if (b - a > 1.24 && !swims) { // nobody jumps higher
+            return null;
+        }
+        List<net.minecraft.world.phys.AABB> way = new ArrayList<>(5);
+        for (int i = 0; i <= 4; i++) {
+            double x = p.getX() + 0.5 + (q.getX() - p.getX()) * i / 4.0, z = p.getZ() + 0.5 + (q.getZ() - p.getZ()) * i / 4.0;
+            double from = i == 0 ? a : i == 4 ? b : top;
+            way.add(new net.minecraft.world.phys.AABB(x - 0.29, from + 0.02, z - 0.29, x + 0.29, top + 1.79, z + 0.29));
+        }
+        List<BlockPos> turn = List.of();
+        for (BlockPos c : BlockPos.betweenClosed(Math.min(p.getX(), q.getX()), Math.min(p.getY(), q.getY()) - 1, Math.min(p.getZ(), q.getZ()),
+                Math.max(p.getX(), q.getX()), (int) Math.floor(top + 1.79), Math.max(p.getZ(), q.getZ()))) {
+            int k = kind(level, c);
+            if ((k & ODD) == 0 || (c.equals(p) || c.equals(p.above())) && !free(k, c.equals(p))) { // whole blocks are looked at by those who plan the step; and out of a bed it was put into it has to get somehow
+                continue;
+            }
+            BlockState s = state(level, c);
+            if (!hits(way, s.getCollisionShape(level, c), c)) {
+                continue;
+            }
+            if (turns(s) && !hits(way, s.cycle(BlockStateProperties.OPEN).getCollisionShape(level, c), c)) {
+                if (turn.isEmpty()) {
+                    turn = new ArrayList<>(2);
+                }
+                turn.add(c.immutable());
+            } else if (!digs || (k & EMPTY) != 0) {
+                return null;
+            }
+        }
+        return turn;
+    }
+
+    private static boolean hits(List<net.minecraft.world.phys.AABB> way, VoxelShape shape, BlockPos at) {
+        for (net.minecraft.world.phys.AABB box : shape.toAabbs()) {
+            net.minecraft.world.phys.AABB there = box.move(at);
+            for (net.minecraft.world.phys.AABB w : way) {
+                if (w.intersects(there)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** Is anything about this step that is neither a whole block nor nothing? Only then it is measured. */
+    private boolean odd(BlockPos p, BlockPos q) {
+        int k = 0;
+        for (int y = Math.min(p.getY(), q.getY()) - 1, top = Math.max(p.getY(), q.getY()) + 2; y <= top; y++) {
+            k |= cell(new BlockPos(p.getX(), y, p.getZ())) | cell(new BlockPos(q.getX(), y, q.getZ()));
+        }
+        return (k & (ODD | TALL)) != 0;
+    }
+
+    /** Places with a name, but no mines: around them it neither digs nor sets blocks on its way, as long as there is another one. */
+    private final List<BlockPos> homes = new ArrayList<>();
+
+    private boolean homely(BlockPos p) {
+        for (BlockPos h : homes) {
+            if (Math.abs(p.getX() - h.getX()) <= 40 && Math.abs(p.getZ() - h.getZ()) <= 40 && Math.abs(p.getY() - h.getY()) <= 16) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static List<BlockPos> homes(ServerLevel level) {
+        List<BlockPos> out = new ArrayList<>();
+        String d = Guard.dimension(level);
+        Settings.world.places.forEach((n, p) -> {
+            if (p.dimension.equals(d) && !n.contains("mine")) {
+                out.add(new BlockPos(p.x, p.y, p.z));
+            }
+        });
+        return out;
+    }
 
     /** Somebody in the middle of the cell above stands on it. The plate of an open trapdoor is as high, but it hangs at the side. */
     private static boolean carries(VoxelShape shape) {
@@ -376,7 +481,7 @@ final class Route {
         if (!can) {
             return -1;
         }
-        double hard = state(level, p).getDestroySpeed(level, p);
+        double hard = state(level, p).getDestroySpeed(level, p) + (!wary && homely(p) ? 4 : 0);
         if (wary && Acts.canHarvest(state(level, p))) { // about what it takes in time, compared with steps
             return 1.5 + Math.min(8, hard);
         }
@@ -386,6 +491,9 @@ final class Route {
     /** A block may be set where nothing is, but not in protected places, because there it could never be taken away again. */
     private boolean maySet(BlockPos p) {
         BlockState s = state(level, p);
+        if (tidies && s.canBeReplaced() && s.getFluidState().isEmpty() && !hurts(s)) {
+            return true;
+        }
         Builder.Site site = Builder.site();
         if (site != null && !site.away) { // scaffolding may stand everywhere, because it is taken down again
             return s.canBeReplaced() && !hurts(s) && !site.planned(p);
@@ -426,6 +534,15 @@ final class Route {
         if (wary && lava(to) && !lava(from.pos)) {
             return;
         }
+        if (odd(from.pos, to)) {
+            List<BlockPos> turn = bumps(level, from.pos, to, digs);
+            if (turn == null) {
+                return;
+            }
+            cost += 2 * turn.size();
+        }
+        int drop = from.pos.getY() - to.getY();
+        cost += drop > 0 && (cell(to.below()) & SOIL) != 0 ? 6 + 6 * drop : 0; // whoever jumps onto a field tramples it
         double total = from.cost + cost + (wet(to) && wet(to.above()) ? 12 : 0) // under water there is no air and it is slow
                 + (lava(to) ? 15 : 0)
                 + (wary && cave(to) ? 14 : 0)
@@ -471,7 +588,7 @@ final class Route {
         double head = clear(p.above(2), false);
         boolean sets = blocks >= 0 && n.used < blocks && !swims && !climbs(p);
         if (sets && head >= 0 && (free(p, true) ? maySet(p) : Guard.place(level, p) == null)) { // where it stands may still be rock now // jumps and sets a block under itself
-            go(n, p.above(), 5 + head, head > 0 ? 1 - gains(p.above(2)) : 1);
+            go(n, p.above(), 5 + head + (homely(p) ? 6 : 0), head > 0 ? 1 - gains(p.above(2)) : 1);
         }
         for (Direction d : Direction.Plane.HORIZONTAL) {
             BlockPos q = p.relative(d);
@@ -482,12 +599,12 @@ final class Route {
                     go(n, q, cost, feet + top > 0 ? -gains(q, q.above()) : 0);
                 } else if (feet == 0) {
                     if (sets && maySet(q.below())) { // a bridge
-                        go(n, q, cost + 6, 1);
+                        go(n, q, cost + 6 + (homely(q) ? 6 : 0), 1);
                     }
                     BlockPos down = q;
                     for (int fall = 1; fall <= leap || wet(down.below()) && fall < 20; fall++) {
                         down = down.below();
-                        if (!free(down, true)) {
+                        if (!free(down, true) || (cell(down) & FLAP) != 0) { // never through an open trapdoor: that is a pit
                             break;
                         }
                         if (stands(down)) {

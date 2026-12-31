@@ -38,6 +38,9 @@ final class Trip {
     /** mine (closed, the usual) or caves; and which mine: a number, new, or empty for the nearest. */
     String style = "", mine = "";
 
+    /** Where the player wants the mine to be; empty: anywhere. */
+    String site = "";
+
     String dimension = "", spot = "", base = "", way = "north";
     /** Where it set out; there it brings everything when it has no home. */
     String from = "";

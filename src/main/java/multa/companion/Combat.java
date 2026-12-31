@@ -1034,8 +1034,8 @@ final class Combat {
                 }
                 case CREEPER -> {
                     Creeper c = (Creeper) f.e;
-                    if (goal && ready && c.getSwelling(1) < 0.3F) {
-                        v -= Math.abs(gap - 2.5) * 2;
+                    if (goal && arm() > 0.9F && !m.body.isUsingItem() && c.getSwelling(1) < 0.12F) { // it is lit from three blocks on and then goes on until one is seven away: a blow from the very end of the arm, and off
+                        v -= Math.abs(gap - 2.85) * 2;
                     } else {
                         boolean lit = c.getSwellDir() > 0;
                         double keep = lit ? 7.5 : 4.2;

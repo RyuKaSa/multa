@@ -10,9 +10,36 @@ You bring it with `/multa spawn` and talk to it in the chat:
 
 multa is a real player in the world, made by the server itself: no second account, no second game. It understands simple English orders by itself. With a key for a language model you can talk to it freely, and the model decides what to do. The mod does the work: walking, mining, crafting, smelting, sorting chests, farming, building, trading, guarding, fighting. It can also live a life of its own, alone or in a village with others. It gets hungry, needs tools and can die, like everybody else.
 
+## New in 1.16.0
+
+Mostly repairs, after watching a multa at work in a real, lived-in base.
+
+**New**
+
+- **Forgetting in one step:** `multa, forget all mines` or `multa, forget everything`, also without a key. It keeps its home, your rules, whose multa it is, and the protection of what players built. Before it forgets everything, it saves a copy in `<world>/multa/forgotten`.
+- **Mining where you say:** name a place `mine`, mark a spot or give a position, and it digs there. Without a word from you it takes the place you named mine before its own old mines.
+- **Sorting chests:** each kind of thing gets a chest of its own, by sign, by what you told it, or by where most of it already lies. It does the same the next time.
+- **It shows what it means:** a glow on the chest, block or field it works on, white sparks for marks and plans, flames over a villager it cannot reach. `/multa set lights off` turns that off.
+
+**Fixed**
+
+- **Walking:** it gets up slabs and stairs, over carpets, and through trapdoors and ladders with a trapdoor on top. It reaches villagers who stand in fields or stalls, and jumps onto fields less often. It no longer builds bridges into nowhere.
+- **Blocks left behind:** it takes down the steps it set under itself, and near named places fills the holes it dug. It avoids digging and placing there as long as there is another way.
+- **Mines:** it finds the mine you named instead of walking off to new land, and no longer starts a new staircase at the surface when you want it to dig in a cave or a room below.
+- **Trading:** it asks only villagers whose job deals in the thing. It remembers offers for a day, and leaves somebody it cannot reach alone for a day instead of trying again and again.
+- **Farming:** if the hoe does not work on a block from above, it tries from the side. It looks for ground near water first, and says why if it cannot make a field.
+- **Nights:** long work pauses for the bed and goes on in the morning. It skips beds it cannot get into, and a guard goes to bed too when you do.
+- **Fighting:** it hits creepers from further away. It no longer runs after a monster it cannot reach over and over. The count of killed monsters works in guard mode too.
+
+**Known flaws**
+
+- On large buildings a few blocks of scaffolding can stay behind.
+- Without armour, several skeletons at once or a creeper close by can still kill it.
+- Companions that all said yes to a home at the same spot protect it against each other. For a village, answer no, or take the homes away with `/multa place remove home-2` and so on, then let them live there.
+
 ## Installing
 
-- Download the jar for your Minecraft version and your loader from the [releases](https://github.com/RyuKaSa/multa/releases/latest), for example `multa-1.15.0+26.3-fabric.jar`.
+- Download the jar for your Minecraft version and your loader from the [releases](https://github.com/RyuKaSa/multa/releases/latest), for example `multa-1.16.0+26.3-fabric.jar`.
 - Put it (on Fabric also [Fabric API](https://modrinth.com/mod/fabric-api)) into the `mods` folder of your game (solo) or of the server. **Other players need nothing.**
 - **A key is optional.** Without one, multa understands simple English orders. With one it understands any sentence and plans longer tasks. The mod is set up for [OpenRouter](https://openrouter.ai). Any address that speaks the OpenAI chat format works, also a free model on your own computer (`/multa url`).
 
@@ -26,7 +53,7 @@ multa is a real player in the world, made by the server itself: no second accoun
 
 ## Simple orders, without a key
 
-`chop 20 wood`, `mine 10 iron`, `make a stone pickaxe`, `bring me 5 bread`, `kill 3 zombies`, `guard me`, `follow me`, `come here`, `stay here`, `go home`, `go to 100 64 -20`, `farm`, `farm sugar cane`, `farm sugar cane without stopping`, `plant sugar cane`, `repair the pickaxe`, `fish`, `sort the chests`, `put everything in the chest`, `sleep`, `eat`, `remember this place as farm`. Join them with "and". Near a home or named place it takes trees and stone only if you add "here": `chop 10 wood here`. If it does not understand a part, it does nothing.
+`chop 20 wood`, `mine 10 iron`, `make a stone pickaxe`, `bring me 5 bread`, `kill 3 zombies`, `guard me`, `follow me`, `come here`, `stay here`, `go home`, `go to 100 64 -20`, `farm`, `farm sugar cane`, `farm sugar cane without stopping`, `plant sugar cane`, `repair the pickaxe`, `fish`, `sort the chests`, `put everything in the chest`, `sleep`, `eat`, `remember this place as farm`, `forget all mines`, `forget everything`. Join them with "and". Near a home or named place it takes trees and stone only if you add "here": `chop 10 wood here`. If it does not understand a part, it does nothing.
 
 `/multa help` lists everything.
 
@@ -76,6 +103,7 @@ It knows the items, recipes, ores and most chests of other mods by their full na
 - It never breaks a chest or another block that holds something. It never attacks pets, villagers or creatures with a name.
 - It does not hit players or other multas by itself. The model is told to be peaceful, but it may decide to, or do it when its own player asks. `/multa set hit-players off` forbids it.
 - By itself it breaks nothing within 50 blocks of homes and named places (`/multa place radius <name> <blocks>`), nothing a player placed since the mod was installed, and nothing that looks built. If you ask for exactly that, it does it. `/multa set break-when-asked off` forbids this too.
+- A place named mine or quarry is there to be dug: only what people built in it is protected.
 - When it has nothing to do, it stays where it is, and goes to bed at night if there is a free one.
 
 ## Costs and privacy
@@ -109,6 +137,7 @@ It knows the items, recipes, ores and most chests of other mods by their full na
 | `Life`, `Village`, `Social`, `Bond` | its own life, villages, talks among multas, companions and villagers |
 | `Survival`, `Combat`, `Night` | food and gear, fighting, sleeping |
 | `Sentry`, `Market`, `Spots` | rounds around a place, villagers and their offers, what is where in the named places |
+| `Litter`, `Glow` | taking its own steps away again, the small lights |
 | `Net` | terminals of Applied Energistics and Refined Storage |
 | `Guard`, `Chests`, `Recipes` | what may be broken, what is in the chests, what is made of what |
 | `Talk`, `Board`, `Keys`, `Settings`, `Usage` | chat and commands, the board, keys, rules, costs |

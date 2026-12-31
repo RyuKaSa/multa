@@ -22,11 +22,24 @@ class Night {
     /** Its own bed, also far away, as long as it can walk there in the evening. */
     private static BlockPos home() {
         var point = Acts.me().getRespawnConfig();
-        if (point == null || !Life.active() || !point.respawnData().dimension().equals(Acts.level().dimension())) {
+        if (point == null || !point.respawnData().dimension().equals(Acts.level().dimension())) {
             return null;
         }
         BlockPos p = point.respawnData().pos();
-        return !p.closerThan(Works.here(), COMMUTE) || Acts.level().isLoaded(p) && !(Acts.level().getBlockState(p).getBlock() instanceof BedBlock) ? null : p;
+        return !p.closerThan(Works.here(), Life.active() ? COMMUTE : 128) || !Life.active() && !Acts.level().isLoaded(p) || Acts.level().isLoaded(p) && !(Acts.level().getBlockState(p).getBlock() instanceof BedBlock) ? null : p;
+    }
+
+    /** Beds it did not get into, and until when it leaves them out: one in a closed house for example. */
+    private final java.util.Map<BlockPos, Long> barred = new java.util.HashMap<>();
+
+    /** A player in this world lies in bed: the night only ends when nobody keeps standing about. */
+    static boolean wanted() {
+        return Acts.level().players().stream().anyMatch(p -> !(p instanceof Body) && p.isSleeping());
+    }
+
+    /** For somebody with an order: not while a player is up and about here. */
+    static boolean calm() {
+        return wanted() || Acts.level().players().stream().noneMatch(p -> !(p instanceof Body) && !p.isSpectator() && p.closerThan(Acts.me(), 64));
     }
 
     /** The end of a day's work: it leaves so early that it is home when the night begins. */
@@ -98,6 +111,12 @@ class Night {
                     }
                     case 2 -> {
                         result = last;
+                        if (!Job.ok(result) && set == null && bed != null && !Acts.me().isSleeping()) {
+                            Companion.log("cannot sleep in the bed at " + Things.at(bed) + ": " + result.replace(FAILED, ""));
+                            barred.put(bed, Acts.level().getGameTime() + 24000);
+                            tries--;
+                            Night.this.last = Acts.me().tickCount - AGAIN + 60; // the next one at once
+                        }
                         back();
                         boolean takes = set != null && Acts.level().getBlockState(set).getBlock() instanceof BedBlock && (waiting || !Life.base().closerThan(set, 32));
                         if (takes && !Guard.own(Acts.level(), set)) { // it was placed by its other half
@@ -119,7 +138,7 @@ class Night {
 
             /** Whoever only waited keeps the place where it comes back after dying. */
             private void back() {
-                if (waiting) {
+                if (waiting && point != null) { // whoever had none is glad of this one: the start of the world may be far away
                     Acts.me().setRespawnPosition(point, false);
                 }
             }
@@ -167,7 +186,7 @@ class Night {
         }
         BlockPos me = Works.here();
         return Works.find(s -> s.getBlock() instanceof BedBlock && s.getValue(BedBlock.PART) == BedPart.HEAD && !s.getValue(BedBlock.OCCUPIED), 48, 60).stream()
-                .filter(b -> !players.contains(b))
+                .filter(b -> !players.contains(b) && Multa.cur.nights.barred.getOrDefault(b, 0L) < Acts.level().getGameTime())
                 .min(Comparator.comparingDouble(b -> b.distSqr(me) + (multas.contains(b) ? 1e5 : 0) + (Life.active() && !Guard.own(Acts.level(), b) ? 1e6 : 0)))
                 .map(BlockPos::immutable)
                 .orElse(null);
@@ -188,7 +207,7 @@ class Night {
     /** Hungry with nothing to do: it looks after itself around there. */
     private Upkeep care;
     private BlockPos around = BlockPos.ZERO;
-    private boolean cares;
+    private boolean cares, tidies;
     private int idle;
 
     /** With nothing to do for a minute it goes to bed; whatever comes gets it up again. */
@@ -198,13 +217,19 @@ class Night {
             if (rest != null) {
                 rest.cancel();
                 rest = null;
-                cares = false;
+                cares = tidies = false;
                 Acts.still();
             }
             return;
         }
         if (rest == null) {
-            if (++idle < IDLE || idle % 20 != 0) {
+            if (++idle == 40 && !Settings.now.stay && Settings.now.level <= 2 && !Mine.Work.night() && Multa.cur.litter.tidy() instanceof Job tidy) { // its steps and holes, as soon as nobody wants anything
+                BlockPos from = Works.here().immutable();
+                tidies = true;
+                rest = Tools.then(tidy, () -> Acts.Walk.near(from, 1.5, false));
+                return;
+            }
+            if (idle < IDLE || idle % 20 != 0) {
                 return;
             }
             if (due()) {
@@ -227,10 +252,11 @@ class Night {
             if (cares) {
                 care.ended(r);
                 cares = false;
-            } else {
+            } else if (!tidies) {
                 Companion.log("had nothing to do and went to bed -> " + Tools.cut(r, 160));
             }
             rest = null;
+            tidies = false;
             Acts.still();
         }
     }

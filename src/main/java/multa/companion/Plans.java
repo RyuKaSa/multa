@@ -542,8 +542,7 @@ final class Plans {
     }
 
     private static Job shown(Map<BlockPos, BlockState> plan, String text) {
-        Multa.cur.shown = plan;
-        Multa.cur.shownFor = 600;
+        plan.keySet().stream().reduce(BlockPos::min).ifPresent(low -> Multa.cur.glow.box(low, plan.keySet().stream().reduce(BlockPos::max).orElse(low), 30));
         return Tools.now(text);
     }
 }

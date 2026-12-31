@@ -365,40 +365,88 @@ final class Chests {
             if (!rules.isEmpty()) {
                 return;
             }
-            List<String> left = new ArrayList<>(Things.GROUPS);
-            for (BlockPos c : chests) { // signs first
-                String sign = Things.clean(label(c)).replaceAll("[^a-z_]", "");
-                for (String g : List.copyOf(left)) {
-                    if (sign.contains(g)
-                            || g.equals("mob_drops") && sign.contains("mob")
-                            || g.equals("ores") && sign.contains("ore")) {
-                        add(c, g);
-                        left.remove(g);
+            shares();
+        }
+
+        /** What a place in its memory says about a chest, for example "chest for ores". */
+        private static String told(BlockPos c) {
+            return Things.clean(label(c) + " " + Spots.about(c)).replaceAll("[^a-z_]", "");
+        }
+
+        private int size(BlockPos c) {
+            Seen s = seen(c);
+            return s == null ? 0 : s.free + stacks(s.items.entrySet());
+        }
+
+        private static int stacks(java.util.Collection<Map.Entry<String, Integer>> items) {
+            return items.stream().mapToInt(e -> (e.getValue() + Recipes.stack(e.getKey()).getMaxStackSize() - 1) / Recipes.stack(e.getKey()).getMaxStackSize()).sum();
+        }
+
+        /**
+         * Each group its own chest: the one with its sign, else the one that holds most of it already, else an empty one that is big enough.
+         * A group too big for one chest gets a second one; only with fewer chests than groups the small ones share.
+         */
+        private void shares() {
+            Map<String, Map<BlockPos, Integer>> held = new HashMap<>();
+            Map<String, Integer> need = new HashMap<>(), room = new HashMap<>();
+            Map<BlockPos, Integer> spare = new LinkedHashMap<>();
+            List<BlockPos> free = new ArrayList<>();
+            for (BlockPos c : chests) {
+                Seen s = seen(c);
+                if (s == null || size(c) == 0) {
+                    continue;
+                }
+                spare.put(c, size(c));
+                free.add(c);
+                for (var e : s.items.entrySet()) {
+                    String g = Things.group(Recipes.stack(e.getKey()));
+                    int n = stacks(List.of(e));
+                    need.merge(g, n, Integer::sum);
+                    held.computeIfAbsent(g, k -> new HashMap<>()).merge(c, n, Integer::sum);
+                }
+            }
+            for (BlockPos c : List.copyOf(free)) { // what is written there comes first
+                String sign = told(c);
+                for (String g : Things.GROUPS) {
+                    if (sign.contains(g) || g.equals("mob_drops") && sign.contains("mob") || g.equals("ores") && sign.contains("ore") && !sign.contains("store")) {
+                        gives(g, c, spare, need, room);
+                        free.remove(c);
                     }
                 }
             }
-            Map<String, Map<BlockPos, Integer>> share = new HashMap<>();
-            for (BlockPos c : chests) {
-                Seen s = seen(c);
-                if (s != null) {
-                    s.items.forEach(
-                            (item, n) -> share.computeIfAbsent(Things.group(Recipes.stack(item)), k -> new HashMap<>())
-                                    .merge(c, n, Integer::sum));
+            record Pair(String group, BlockPos chest, int n) {}
+            List<Pair> pairs = new ArrayList<>();
+            held.forEach((g, m) -> m.forEach((c, n) -> pairs.add(new Pair(g, c, n))));
+            pairs.sort(Comparator.comparingInt((Pair p) -> -p.n).thenComparing(Pair::group));
+            for (Pair p : pairs) {
+                if (!room.containsKey(p.group) && free.remove(p.chest)) {
+                    gives(p.group, p.chest, spare, need, room);
                 }
             }
-            for (String g :
-                    left) { // the order people already made stays: a group goes where most of it is, and groups may
-                // share a chest
-                Map<BlockPos, Integer> held = share.get(g);
-                if (held != null) {
-                    add(
-                            held.entrySet().stream()
-                                    .max(Map.Entry.comparingByValue())
-                                    .orElseThrow()
-                                    .getKey(),
-                            g);
+            List<String> order = new ArrayList<>(need.keySet());
+            order.sort(Comparator.comparingInt((String g) -> -need.get(g)).thenComparing(g -> g));
+            for (String g : order) {
+                for (int i = 0; i < 6 && room.getOrDefault(g, 0) < need.get(g); i++) {
+                    int miss = need.get(g) - room.getOrDefault(g, 0);
+                    BlockPos stays = free.isEmpty() && !room.containsKey(g) ? held.get(g).entrySet().stream().filter(e -> spare.get(e.getKey()) >= miss).max(Map.Entry.comparingByValue()).map(Map.Entry::getKey).orElse(null) : null;
+                    BlockPos to = stays != null ? stays : free.stream().filter(c -> spare.get(c) >= miss).min(Comparator.comparingInt(spare::get))
+                            .or(() -> free.stream().max(Comparator.comparingInt(spare::get)))
+                            .or(() -> spare.keySet().stream().filter(c -> spare.get(c) > 0 && !names.getOrDefault(c, "").contains(g)).max(Comparator.comparingInt(spare::get)))
+                            .orElse(null);
+                    if (to == null) {
+                        break;
+                    }
+                    free.remove(to);
+                    gives(g, to, spare, need, room);
                 }
             }
+        }
+
+        private void gives(String g, BlockPos c, Map<BlockPos, Integer> spare, Map<String, Integer> need, Map<String, Integer> room) {
+            int n = Math.min(spare.get(c), Math.max(0, need.getOrDefault(g, 0) - room.getOrDefault(g, 0)));
+            room.merge(g, n, Integer::sum);
+            spare.merge(c, -n, Integer::sum);
+            add(c, g);
         }
 
         /** Whether the chest this belongs to still has room, counting what is already on the way there. */
@@ -422,7 +470,7 @@ final class Chests {
 
         private void add(BlockPos chest, String items) {
             homes.merge(chest, Things.items(items), Predicate::or);
-            names.merge(chest, items, (a, b) -> a + "," + b);
+            names.merge(chest, items.trim(), (a, b) -> a + "," + b);
         }
 
         private String plan() {
@@ -449,6 +497,7 @@ final class Chests {
                     return fail("there are no chests within " + radius + " blocks of " + Things.at(middle));
                 }
                 decide();
+                homes.keySet().stream().limit(8).forEach(c -> Multa.cur.glow.box(c, c, 30));
                 for (BlockPos c : homes.keySet()) {
                     if (!isChest(Acts.level().getBlockState(c))) {
                         return fail("there is no chest at " + Things.at(c));
@@ -553,6 +602,12 @@ final class Chests {
                         }
                     });
                 }
+            }
+            if (moved == 0 && !stayed.isEmpty() && Acts.freeSlots() <= 1) {
+                return fail("my bag is full, so I cannot carry anything from chest to chest; put something away first");
+            }
+            if (!rules.isEmpty()) { // next time it knows without being told
+                names.forEach(Spots::chest);
             }
             return done("ok: moved " + moved + " items. " + plan()
                     + (stayed.isEmpty()

@@ -379,7 +379,44 @@ final class Mine {
     // ---- the work
 
     /** Finds the mine to go on with, or null for a new one. */
-    static Mine choose(List<Mine> all, String wish) {
+    /** The place, mark or position meant with this; without a word the mine the player has named. Null if there is none. */
+    static BlockPos site(String wish) {
+        String w = wish.trim();
+        if (w.matches("-?\\d+[ ,]+-?\\d+[ ,]+-?\\d+")) {
+            return Things.pos(w.replaceAll("[ ,]+", " "));
+        }
+        if (w.equalsIgnoreCase("here")) {
+            return Works.here().immutable();
+        }
+        if (!w.isEmpty()) {
+            return Plans.where(w);
+        }
+        String here = Guard.dimension(Acts.level());
+        BlockPos me = Works.here();
+        var named = new ArrayList<BlockPos>();
+        Multa.cur.brain.marks.stream().filter(m -> Guard.pit(m.name) && m.dimension.equals(here)).map(m -> Things.pos(m.at)).filter(p -> p.closerThan(me, 1000)).forEach(named::add);
+        if (!named.isEmpty()) { // shown by standing there: more exact than the middle of a place
+            return named.getLast();
+        }
+        Settings.world.places().forEach((n, p) -> {
+            if (Guard.pit(n) && p.dimension.equals(here)) {
+                named.add(new BlockPos(p.x, p.y, p.z));
+            }
+        });
+        return named.stream().filter(p -> p.closerThan(me, 1000)).min(java.util.Comparator.comparingDouble(p -> p.distSqr(me))).orElse(null);
+    }
+
+    static Mine choose(List<Mine> all, Trip t) {
+        if (t.site.isEmpty()) {
+            return choose(all, t.mine);
+        }
+        BlockPos at = Things.pos(t.site);
+        String here = Guard.dimension(Acts.level());
+        return all.stream().filter(m -> m.dimension.equals(here) && (m.entrance().closerThan(at, 28) || m.near(at)))
+                .min(java.util.Comparator.comparingDouble(m -> m.entrance().distSqr(at))).orElse(null);
+    }
+
+    private static Mine choose(List<Mine> all, String wish) {
         String here = Guard.dimension(Acts.level());
         if (wish.matches(".*new.*")) {
             return null;
@@ -400,7 +437,9 @@ final class Mine {
         private Level level;
         private BlockPos cell;
         private Direction way;
-        private int stage, turns, dark, seen, stuck, have, got, sheltered, arm, quiet, nights;
+        private boolean arrived;
+        private List<BlockPos> rocks;
+        private int reaches, stage, turns, dark, seen, stuck, have, got, sheltered, arm, quiet, nights;
         private boolean needy;
         private final Map<String, Integer> later = new HashMap<>(), tried = new HashMap<>();
         private final Map<String, Integer> before = Works.bag();
@@ -415,7 +454,7 @@ final class Mine {
             if (t.from.isEmpty()) {
                 t.from = Things.at(origin);
             }
-            mine = choose(Multa.cur.brain.mines, t.mine);
+            mine = choose(Multa.cur.brain.mines, t);
         }
 
         // ---- what it needs down there
@@ -634,7 +673,11 @@ final class Mine {
             if (mine == null) {
                 return y;
             }
-            y = Math.min(y, Math.max(mine.entrance().getY() - 12, 15)); // on low land there is only earth and sand higher up
+            int door = mine.entrance().getY();
+            if (!t.site.isEmpty() && door < 40) { // a spot under the ground is meant as it is
+                y = t.height == 999 ? door : Math.min(y, door);
+            }
+            y = Math.min(y, Math.max(door - 12, 15)); // on low land there is only earth and sand higher up
             int y0 = y;
             for (int off : new int[] {0, -8, 8, -16, 16, 24}) {
                 int at = y0 + off;
@@ -878,13 +921,30 @@ final class Mine {
             return Acts.level().isDarkOutside() && Acts.level().dimensionType().hasSkyLight();
         }
 
+        /** The way from here into solid ground that may be dug, or null. */
+        private static Direction rock(BlockPos p) {
+            for (Direction d : Direction.Plane.HORIZONTAL) {
+                boolean solid = true;
+                for (int i = 1; i <= 8 && solid; i++) {
+                    for (int y = 0; y < 2 && solid; y++) {
+                        BlockPos q = p.relative(d, i).above(y);
+                        solid = !at(q).isAir() && at(q).getFluidState().isEmpty() && Guard.refuses(Acts.level(), q) == null;
+                    }
+                }
+                if (solid) {
+                    return d;
+                }
+            }
+            return null;
+        }
+
         private Job surface() {
             if (night() && Works.hostile(10) == null && Works.bare() && sky(Works.here()) && Guard.place(Acts.level(), Works.here()) == null && nights++ < 6
                     && (needs || (mine != null ? !mine.near(Works.here()) : !Acts.canHarvest(Blocks.STONE.defaultBlockState())))) {
                 doing = "hiding for the night";
                 return burrow(Work::night);
             }
-            if (mine != null && t.mine.isEmpty() && !mine.entrance().closerThan(Works.here(), 350)) {
+            if (mine != null && t.mine.isEmpty() && t.site.isEmpty() && !mine.entrance().closerThan(Works.here(), 350)) {
                 Companion.log("mine-" + mine.number + " is too far away for now, so a new one here");
                 mine = null;
             }
@@ -908,12 +968,43 @@ final class Mine {
                 return pause("you have no pickaxe and I could not make one", "Get wood (chop) or a pickaxe from a chest or a player.");
             }
             BlockPos me = Works.here();
+            if (!t.site.isEmpty() && !arrived && !me.closerThan(Things.pos(t.site), 4)) { // where the player wants it, and nowhere else
+                if (reaches++ > 3) {
+                    return pause("I cannot get to the place for the mine at " + t.site + ": " + last.replace(FAILED, ""), "Try go_to, or let the player show the way.");
+                }
+                doing = "going to the place for the mine at " + t.site;
+                return byDay(() -> Trail.travel(Things.pos(t.site), 2, true), Things.pos(t.site));
+            }
+            if (!t.site.isEmpty() && me.getY() < 40 && !sky(me)) { // in a built room, a stronghold for example: out to the nearest rock
+                arrived = true;
+                if (rocks == null && rock(me) == null) {
+                    rocks = new ArrayList<>();
+                    for (BlockPos p : BlockPos.betweenClosed(me.offset(-28, -4, -28), me.offset(28, 4, 28))) {
+                        if (Route.stands(Acts.level(), p) && Route.free(Acts.level(), p, true) && Route.free(Acts.level(), p.above(), false) && Works.dry(p) && rock(p) != null) {
+                            rocks.add(p.immutable());
+                        }
+                    }
+                    rocks.sort(java.util.Comparator.comparingDouble(p -> p.distSqr(me)));
+                    rocks = new ArrayList<>(rocks.subList(0, Math.min(rocks.size(), 400)));
+                }
+                if (rocks != null && !rocks.isEmpty() && rock(me) == null && reaches++ < 12) {
+                    BlockPos p = rocks.removeFirst();
+                    rocks.removeIf(q -> q.closerThan(p, 3));
+                    doing = "looking for rock near " + t.site;
+                    Acts.Walk w = Acts.Walk.near(p, 0.5, false);
+                    w.patience = 1;
+                    return w;
+                }
+            }
+            if (!t.site.isEmpty() && stuck > 6) {
+                return pause("nothing can be dug at " + t.site + (Guard.place(Acts.level(), me) != null ? ": it is in the protected area around " + Guard.place(Acts.level(), me) : ": the ground there is wet or loose"), "Let the player name another spot.");
+            }
             if (Guard.place(Acts.level(), me) != null || !Works.dry(me) || !Acts.me().onGround() || at(me).is(Blocks.POWDER_SNOW) || at(me.below()).is(Blocks.POWDER_SNOW) || at(me.below(2)).is(Blocks.POWDER_SNOW) || at(me.below()).is(net.minecraft.tags.BlockTags.LEAVES) || at(me.below()).is(net.minecraft.tags.BlockTags.LOGS)) {
                 if (stuck++ > 30) {
                     return pause("I found no free, dry ground for a mine", "Go somewhere else, or let the player name a place.");
                 }
                 doing = "looking for a place for a mine";
-                return further(60);
+                return t.site.isEmpty() ? further(60) : further(8);
             }
             mine = new Mine();
             settled = 999;
@@ -925,7 +1016,7 @@ final class Mine {
             level = new Level();
             level.path.add(me.asLong());
             cell = me;
-            way = Acts.me().getDirection();
+            way = !t.site.isEmpty() && rock(me) != null ? rock(me) : Acts.me().getDirection();
             stage = 2;
             stuck = 0;
             Companion.log("starts mine-" + mine.number + " at " + Things.at(me));

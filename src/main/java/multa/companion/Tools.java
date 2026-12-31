@@ -906,9 +906,17 @@ final class Tools {
         tool(
                 "forget_place",
                 "12",
-                "Forget a named place of yours when the player wants that. It is then no longer protected.",
+                "Forget a named place, a mark or one of your mines (mine-1) when the player wants that. A place is then no longer protected.",
                 a -> {
                     String n = Things.clean(text(a, "name", ""));
+                    if (n.matches("(all_?)?((your|my|the|of|old)_)*mines|all")) {
+                        return now(n.equals("all") ? Job.FAILED + "say which, or use the tool forget" : Multa.cur.brain.forgetMines());
+                    }
+                    if (n.matches("mine_?\\d+") && Multa.cur.brain.mines.removeIf(m -> n.replaceFirst("mine_?", "").equals("" + m.number))
+                            || Multa.cur.brain.marks.removeIf(m -> Things.clean(m.name).equals(n))) {
+                        Multa.cur.brain.save();
+                        return now("ok: forgotten");
+                    }
                     if (Settings.world.places.remove(Settings.key(n)) == null) {
                         return now(Job.FAILED + "you have no place called " + n + " that you may forget; your home and common places are changed with commands");
                     }
@@ -957,7 +965,7 @@ final class Tools {
                 "action string start, go_on or end; empty is start",
                 "goal string what to bring, for example diamond, raw_iron, cobblestone, log, sand, leather; or a creature; or resources (a bit of everything from below); or iron_armor (makes itself a pickaxe and a full set of iron)",
                 "style string for ores and stone: mine (the usual: stairs down and corridors of its own, closed against caves, water and lava, with torches; safe; works with an empty bag too, it gets wood and makes its tools, and iron armor before it goes deep; brings the other ores along) or caves (looks around in open caves: finds more at once, but monsters and getting lost are likely; only if asked for or well equipped)",
-                "mine string which of your mines to go on in: its number, or new; empty is the nearest one, which continues where it stopped",
+                "mine string where to dig: a named place, a mark or \"x y z\" the player gave you; or the number of one of your mines; or new for a new one right here. Empty: the place the player named mine, else your nearest mine, which continues where it stopped",
                 "count int how many in all",
                 "also string what else to take when it is in sight, with commas, for example iron,coal,redstone; for mining, iron and coal let you make new tools down there",
                 "junk string what to throw away when the bag gets full, for example cobbled_deepslate,tuff,gravel,dirt,diorite,andesite,granite",
@@ -1142,6 +1150,29 @@ final class Tools {
                 "at string x y z; empty is where you stand; for a villager words from its offers, for example mending, then it is found even after it walked on",
                 "what string what is there or how to use it, short");
         tool(
+                "forget",
+                "12",
+                "Forget in one call, when your player says so or it is no longer true: what=everything (all you ever learned; ends the conversation, so call nothing after it), what=mines (all mines at once, with their marks, places and lines in your note), what=chests, or what=villagers. Only everything if they really said everything. With ignore=true you also leave those villagers alone from now on, for example some that are shut in.",
+                a -> {
+                    String what = text(a, "what", "");
+                    if (what.trim().matches("(?i)(absolutely |really )?(everything|all|anything|all memor(y|ies)|your (whole |entire )?memory)( you know)?[.!]?")) {
+                        Multa.cur.brain.blank = true;
+                        return now("ok: everything is being forgotten now");
+                    }
+                    if (what.matches("(?i).*\\b(mines?|quarry|quarries)\\b.*")) {
+                        return now(Multa.cur.brain.forgetMines());
+                    }
+                    if (what.matches("(?i).*(chest|container|barrel|inventor).*")) {
+                        int n = Multa.cur.chests.size();
+                        Multa.cur.chests.clear();
+                        Chests.save();
+                        return now("ok: forgot what lies in " + n + " chests");
+                    }
+                    return now(Market.forget(what, text(a, "ignore", "").equalsIgnoreCase("true")));
+                },
+                "what string! everything, mines, chests, villagers, or only some of the villagers: a job such as farmer, or words of an offer",
+                "ignore boolean true: do not go to them any more either");
+        tool(
                 "chests",
                 "12",
                 "Look into all chests around you and tell what is inside.",
@@ -1212,7 +1243,7 @@ final class Tools {
                 "1",
                 "Move things between chests by kind, all in one call: \"put all ores in that chest\", \"blocks left, mob drops right\", or simply tidy up everything around a spot. Do not do this with take and put. Without rules each group ("
                         + String.join(", ", Things.GROUPS)
-                        + ") goes to the chest whose sign names it, or that already holds most of it.",
+                        + ") gets a chest of its own: the one whose sign or note in your memory names it, else the one that already holds most of it, else an empty one, and a second one when it is too much. Rules you give are remembered for the next time.",
                 Tools::sort,
                 "rules array only when somebody says what goes where: a list of texts \"what -> x y z\", for example \"mob_drops -> 10 64 -5\"; what is a group, an item or a pattern like *_log",
                 "radius int up to 32, else 12",
@@ -1739,8 +1770,17 @@ final class Tools {
         if (a.has("style")) {
             t.style = Things.clean(text(a, "style", ""));
         }
-        if (a.has("mine")) {
-            t.mine = Things.clean(text(a, "mine", ""));
+        String wish = text(a, "mine", "").trim();
+        if (wish.toLowerCase().matches("new|(mine[-_ ]?)?\\d+") && Mine.site(wish) == null) {
+            t.mine = Things.clean(wish).replaceFirst("^mine_?", "");
+            t.site = "";
+        } else if (!wish.isEmpty() || !on) {
+            BlockPos site = Mine.site(wish);
+            if (site == null && !wish.isEmpty()) {
+                return now(Job.FAILED + "you know no mine, place or mark called " + wish + "; give its number, its name, or a position \"x y z\"");
+            }
+            t.site = site == null ? "" : Things.at(site);
+            t.mine = "";
         }
         if (a.has("junk")) {
             t.junk = names(text(a, "junk", ""));
@@ -2077,6 +2117,14 @@ final class Tools {
             }
             return way;
         }
+        if (p == null && Acts.level().isLoaded(at) && !Route.stands(Acts.level(), at)) { // a place in the air, named by somebody who flew: the ground under it
+            for (int i = 1; i <= 8; i++) {
+                if (Route.stands(Acts.level(), at.below(i)) && Route.free(Acts.level(), at.below(i), true)) {
+                    at = at.below(i);
+                    break;
+                }
+            }
+        }
         BlockPos there = at;
         return then(Trail.travel(at, 2.5, false), () -> {
             if (p != null || Math.abs(Works.here().getY() - there.getY()) < 2) {
@@ -2148,8 +2196,8 @@ final class Tools {
                             ? "ok: moved " + n + "; the chest now holds " + now
                             : Job.FAILED
                                     + (take
-                                            ? "the chest holds only " + now
-                                            : "nothing was moved; your bag has none of it or the chest is full"));
+                                            ? Acts.freeSlots() == 0 ? "your bag is full, so nothing can be taken; to move things between chests use sort_chests, it does all of that in one call" : "the chest holds only " + now
+                                            : Acts.slot(what) < 0 ? "your bag has none of it" : "this chest is full; leave x, y and z out and it goes where there is room, or use sort_chests"));
         });
     }
 
@@ -2227,7 +2275,7 @@ final class Tools {
                 been.remove(null);
                 String where = String.join(", ", been.stream().map(Things::at).toList());
                 return moved.isEmpty()
-                        ? fail(take ? "no known chest within 48 blocks holds that" + Chests.unopened() : "nothing was moved; your bag has none of it or no chest has room" + (full.isEmpty() ? "" : " (" + full + ")"))
+                        ? fail(take && Acts.freeSlots() == 0 ? "your bag is full, so nothing can be taken; to move things between chests use sort_chests" : take ? "no known chest within 48 blocks holds that" + Chests.unopened() : "nothing was moved; your bag has none of it or no chest has room" + (full.isEmpty() ? "" : " (" + full + ")"))
                         : done("ok: " + (take ? "took " : "put away ") + Things.list(moved) + " (chests: " + where + ")"
                                 + (take && Acts.freeSlots() == 0 ? "; your bag is full" : ""));
             }

@@ -106,7 +106,7 @@ final class Settings {
     Map<String, Integer> allow = new TreeMap<>();
     /** How many talks a day each one begins; below 0: as the money allows. */
     double talks = -1;
-    boolean plan = true, asked = true, share, stay, bell = true, command = true;
+    boolean plan = true, asked = true, lights = true, share, stay, bell = true, command = true;
     double dollarsPerPlayer;
 
     record Rule(
@@ -184,6 +184,13 @@ final class Settings {
                     1,
                     s -> s.share ? 1 : 0,
                     (s, v) -> s.share = v > 0),
+            new Rule(
+                    "lights",
+                    "small lights show what a multa means: marks, plans, the block, chest or field it works on, and in flames what it cannot get to",
+                    0,
+                    1,
+                    s -> s.lights ? 1 : 0,
+                    (s, v) -> s.lights = v > 0),
             new Rule(
                     "stay",
                     "a multa stays when its player leaves the game",
@@ -385,6 +392,19 @@ final class Settings {
             return s.filter(Files::isDirectory).sorted(java.util.Comparator.reverseOrder()).toList();
         } catch (IOException e) {
             return List.of();
+        }
+    }
+
+    /** One copy of the memory under this name, for whoever regrets it. */
+    static void keep(String name) {
+        Path to = dir.resolve(name);
+        try (var s = Files.list(dir)) {
+            Files.createDirectories(to);
+            for (Path f : s.filter(f -> f.toString().endsWith(".json")).toList()) {
+                Files.copy(f, to.resolve(f.getFileName()), StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (java.io.IOException e) {
+            Companion.LOG.warn("the memory could not be copied to {}", to, e);
         }
     }
 

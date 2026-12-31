@@ -542,7 +542,7 @@ final class Brain {
     /** What a favour may not do. */
     private String refused(Call c) {
         c.args.remove("asked");
-        return !c.name.matches("bond|off_duty|repeat|guard|follow|live|forget_place|remember_place|share_work|trip") ? null
+        return !c.name.matches("bond|off_duty|repeat|guard|follow|live|forget|forget_place|remember_place|share_work|trip") ? null
                 : Job.FAILED + "not for a favour: only your player may order that";
     }
 
@@ -564,7 +564,7 @@ final class Brain {
     // ---- talking while it works: the job goes on, and the model decides what the message means for it
 
     /** Tools that need neither hands nor feet, so they can be used in between. */
-    private static final String AT_ONCE = "say|note_write|note_edit|task_list|look|scan|find_item|recipe|map|view|mark|diary|off_duty";
+    private static final String AT_ONCE = "forget|say|note_write|note_edit|task_list|look|scan|find_item|recipe|map|view|mark|diary|off_duty";
 
     /** The conversation so far, with the message; null if there is none. It never becomes part of the main one, only its outcome does. */
     private JsonArray side;
@@ -741,6 +741,20 @@ final class Brain {
     }
 
     void tick() {
+        if (blank) {
+            blank = false;
+            Talk.say(forgetAll());
+            return;
+        }
+        if (mined) { // the trip it is on goes to a mine it shall not know any more
+            mined = false;
+            if (job != null && current != null && current.name.equals("trip")) {
+                job.cancel();
+                job = null;
+                Acts.still();
+                end("ended, because the mines were to be forgotten");
+            }
+        }
         if (resuming > 0 && multa.body.tickCount % 40 == 0 && job == null) {
             takeUp();
         }
@@ -753,19 +767,37 @@ final class Brain {
         } else { // also while the model is still thinking about an answer
             duty();
         }
+        if (job != null && night == null && !multa.body.isSleeping() && age > 200 && multa.body.tickCount % 100 == 0 && multa.body.onGround() && Mine.Work.night()
+                && (current == null || !current.name.matches("sleep|guard|follow|deliver|trip|repeat|wait")) && (trip == null || !trip.running) && Night.calm() && multa.nights.due()) {
+            night = multa.nights.job(true); // the work waits for the morning
+            sleeper = job;
+            Acts.still();
+        }
+        if (night != null && (job != sleeper || night.tick() != null)) {
+            night.cancel();
+            night = null;
+            sleeper = null;
+            Acts.still();
+        }
         if (job != null) {
-            String r;
+            String x;
             try {
-                r = job.tick();
+                x = night != null ? null : job.tick();
             } catch (RuntimeException e) {
                 Companion.LOG.error("the job {} broke", doing(), e);
                 job.cancel();
-                r = Job.FAILED + "an error inside the tool";
+                x = Job.FAILED + "an error inside the tool";
             }
+            String r = x;
             if (r == null) {
                 if (++age > 20 && current != null && !inbox.isEmpty() && !waiting) {
                     listen();
                 }
+                return;
+            }
+            Job tidy = current == null || current.name.matches("trip|explore|build|place|move|wait") || !multa.litter.under() ? null : multa.litter.tidy(); // the rest when it has nothing to do
+            if (tidy != null) { // the call ends when it is down from its scaffolding
+                job = Tools.then(tidy, () -> () -> r, no -> () -> r);
                 return;
             }
             job = null;
@@ -817,12 +849,20 @@ final class Brain {
     private net.minecraft.core.BlockPos mapped;
     private final java.util.Map<String, Integer> seen = new java.util.HashMap<>();
     private int small, waited;
+    /** Asleep in the middle of this work. */
+    private Job night, sleeper;
+    /** Tools that change nothing: the same answer twice is the same answer, wherever it stands. */
+    private static final String READS = "look|scan|find_item|recipe|map|view|chests|inventories|place_memory|window|diary";
     /** Something was really done since the last task was ticked off. */
     private boolean worked;
     private final Deque<Boolean> recent = new ArrayDeque<>();
     private static final int MOST_SMALL = 25;
     private static final String SMALL = "move_item|window|close_window|place|dig|move|turn|scan|look|use_block|find_item|map|press_button",
             BIG = "mine|farm|plant|craft|get|smelt|build|clear|sort_chests|repair|fish|breed|trade|attack|brew|use_on|enchant|light_up|explore|deliver|sleep|fetch_my_things|repeat|guard|follow|trip";
+
+    private static boolean fine(String result) {
+        return Job.ok(result);
+    }
 
     private void end(String result) {
         String line = current.name + current.args + " -> " + Tools.cut(result, 160);
@@ -833,6 +873,10 @@ final class Brain {
             mapped = multa.body.blockPosition(); // once for each spot, it is long
             result += "\n" + Tools.map();
         }
+        if (!fine(result) && result.matches("(?s).*(within \\d+ blocks|in the area|no chest has room|known chests? nearby).*")) { // what it looks for is mostly at home
+            String away = Spots.away();
+            result += away.isEmpty() ? "" : ". You are " + away;
+        }
         calls.add(line);
         while (calls.size() > 200) {
             calls.removeFirst();
@@ -840,7 +884,7 @@ final class Brain {
         Companion.log(current.name + current.args + " -> " + result);
         // the same call with the same result, the same bag and the same place: nothing has changed, so it goes in a circle
         int again = seen.merge(
-                line + multa.body.blockPosition() + Things.count(multa.body.getInventory().getNonEquipmentItems()), 1, Integer::sum);
+                current.name.matches(READS) ? line : line + multa.body.blockPosition() + Things.count(multa.body.getInventory().getNonEquipmentItems()), 1, Integer::sum);
         boolean fine = Job.ok(result);
         worked |= fine && (current.name.equals("mark") || !current.name.matches(AT_ONCE + "|task_done|wait|turn"));
         if (current.name.matches(SMALL)) {
@@ -1575,6 +1619,77 @@ final class Brain {
         trip = kept = null;
         lent = false;
         save();
+    }
+
+    /** Set by the tool; done before the next step, because the conversation goes with it. */
+    boolean blank;
+    private boolean mined;
+
+    /** Its own mines, the marks and places named so, the trip there, and what its note says about them. */
+    String forgetMines() {
+        List<String> gone = new ArrayList<>(mines.stream().map(m -> "mine-" + m.number).toList());
+        mines.clear();
+        marks.stream().filter(m -> Guard.pit(m.name)).forEach(m -> gone.add("the mark " + m.name));
+        marks.removeIf(m -> Guard.pit(m.name));
+        gone.addAll(unname(Guard::pit));
+        if (trip != null && trip.how.equals("mine") || kept != null) {
+            trip = kept = null;
+            lent = false;
+            mined = true;
+            gone.add("the trip");
+        }
+        java.util.regex.Pattern about = java.util.regex.Pattern.compile("(?i)\\b(\\w+_)?mines?\\b|\\bquarry\\b");
+        note = String.join(" ", java.util.Arrays.stream(note.split("(?<=[.;!])\\s+|\\n")).filter(x -> !about.matcher(x).find()).toList());
+        calls.removeIf(c -> about.matcher(c).find());
+        save();
+        return gone.isEmpty() ? "ok: there was no mine to forget" : "ok: forgot " + String.join(", ", gone) + ", and took the mines out of the note";
+    }
+
+    /** Takes names from its own places, not from the common ones and never from its home. */
+    private List<String> unname(java.util.function.Predicate<String> which) {
+        String mine = Settings.key("");
+        List<String> out = new ArrayList<>();
+        Settings.world.places.keySet().removeIf(k -> {
+            boolean gone = k.startsWith(mine) && !k.equals(multa.is.home) && !Settings.name(k).equals("home") && !Settings.name(k).equals(multa.is.home) && which.test(k);
+            if (gone) {
+                out.add("the place " + Settings.name(k));
+            }
+            return gone;
+        });
+        Settings.save();
+        return out;
+    }
+
+    /** All it has learned. What stays was set by people with commands: home, rules, whose multa it is; and what players have built stays protected. */
+    private String forgetAll() {
+        Settings.keep("forgotten");
+        relieve();
+        forget();
+        List<String> places = unname(n -> true);
+        mines.clear();
+        marks.clear();
+        designs.clear();
+        sellers.clear();
+        unreached.clear();
+        spots.clear();
+        multa.chests.clear();
+        multa.used.clear();
+        multa.life.diary.clear();
+        multa.life.goals.clear();
+        multa.life.facts.clear();
+        multa.life.troubles.clear();
+        multa.life.steps.clear();
+        multa.life.dream = "";
+        lead = null;
+        wish = aside = briefed = "";
+        tokens = 0;
+        fresh();
+        save();
+        Chests.save();
+        Used.save();
+        Life.save();
+        Companion.log("forgot everything");
+        return "I have forgotten everything: talks, tasks, note, mines, marks, chests, villagers and buildings." + (places.isEmpty() ? "" : " No longer protected: " + String.join(", ", places) + ".") + " I only still know my home and my rules.";
     }
 
     void shorten() {

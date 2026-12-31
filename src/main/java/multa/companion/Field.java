@@ -69,7 +69,7 @@ final class Field extends Job.Script {
                 }
             }
         }
-        List<BlockPos> wet = all.stream().filter(Field::wet).toList();
+        List<BlockPos> wet = all.stream().filter(p -> p.closerThan(middle, 14) && wet(p)).toList(); // water close by is worth some steps, but the field stays where it was wanted
         List<BlockPos> from = wet.size() >= Math.min(count, 6) ? wet : all;
         Set<BlockPos> can = new HashSet<>(from);
         BlockPos best = null;
@@ -91,7 +91,8 @@ final class Field extends Job.Script {
             return new ArrayList<>();
         }
         BlockPos b = best;
-        return new ArrayList<>(from.stream().filter(p -> p.closerThan(b, 9) && Math.abs(p.getY() - b.getY()) <= 1).sorted(Comparator.comparingDouble(p -> p.distSqr(b))).limit(count * 2L).toList());
+        Comparator<BlockPos> near = Comparator.comparingDouble(p -> p.distSqr(b) + (can.contains(p) ? 0 : 200)); // dry ground only when the wet does not suffice
+        return new ArrayList<>(all.stream().filter(p -> p.closerThan(b, 9) && Math.abs(p.getY() - b.getY()) <= 1).sorted(near).limit(count * 2L).toList());
     }
 
     @Override
@@ -103,6 +104,7 @@ final class Field extends Job.Script {
             }
             step = 0;
             tiles = choose();
+            tiles.stream().limit(count).reduce(BlockPos::min).ifPresent(low -> Multa.cur.glow.area(low, tiles.stream().limit(count).reduce(BlockPos::max).orElse(low), () -> set < count));
         }
         if (at != null && step == 1 && !Job.ok(last)) {
             why = last;
@@ -121,7 +123,15 @@ final class Field extends Job.Script {
                 if (!Things.id(Acts.level().getBlockState(p)).equals("farmland")) {
                     Acts.hold(s -> Things.id(s).endsWith("_hoe"));
                     String r = Acts.useTop(p);
-                    why = Job.ok(r) ? why : r;
+                    if (!Job.ok(r)) { // from the side it works as well
+                        String first = r;
+                        r = Acts.use(p);
+                        why = Job.ok(r) ? why : first.replace(Job.FAILED, "") + " (with the " + Things.id(Acts.me().getMainHandItem()) + " in the hand on " + Things.id(Acts.level().getBlockState(p)) + " at " + Things.at(p)
+                                + ", over it " + Things.id(Acts.level().getBlockState(over)) + ", standing at " + Things.at(Works.here()) + ")";
+                        if (!Job.ok(r)) {
+                            Companion.log("the hoe did nothing: " + why);
+                        }
+                    }
                 }
                 return Job.pause(5);
             }
@@ -130,15 +140,19 @@ final class Field extends Job.Script {
             step = 0;
             BlockPos p = at;
             at = null;
-            if (Things.id(Acts.level().getBlockState(p)).equals("farmland") && Job.ok(Acts.place(p.above(), s -> Things.id(s).equals(seed)))) {
-                set++;
-                dry += wet(p) ? 0 : 1;
-                return Job.pause(4);
+            if (Things.id(Acts.level().getBlockState(p)).equals("farmland")) {
+                String r = Acts.place(p.above(), s -> Things.id(s).equals(seed));
+                if (Job.ok(r)) {
+                    set++;
+                    dry += wet(p) ? 0 : 1;
+                    return Job.pause(4);
+                }
+                why = r;
             }
             lost++;
         }
         if (set >= count || tiles.isEmpty() || Acts.have(seed) == 0 || lost > 12 || Acts.have(s -> Things.id(s).endsWith("_hoe")) == 0) {
-            return set == 0 ? fail("found no ground near " + Things.at(middle) + " for a field; it needs grass or dirt with nothing on it, best beside water" + (why.isEmpty() ? "" : "; " + why.replace(FAILED, "")))
+            return set == 0 ? fail((lost > 0 ? "could not make a field near " : "found no ground near ") + Things.at(middle) + " for a field; it needs grass or dirt with nothing on it, best beside water" + (why.isEmpty() ? "" : "; " + why.replace(FAILED, "")))
                     : done("ok: made a field and planted " + set + " " + seed + " around " + Things.at(Works.here()) + (dry > 0 ? "; " + dry + " of them have no water within 4 blocks and grow slower" : "; water is near") + ". It takes some days; then farm harvests and plants anew");
         }
         BlockPos p = tiles.removeFirst();

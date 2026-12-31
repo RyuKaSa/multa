@@ -1065,6 +1065,14 @@ final class Works {
                 if (all.isEmpty()) {
                     return in() == 0 ? fail("nothing to smelt in your bag or in known chests nearby") : fail("no free furnace within 24 blocks");
                 }
+                if (count > 0 && step == 3 && fed >= count && kinds.values().stream().distinct().mapToInt(r -> bag().getOrDefault(r, 0) - before.getOrDefault(r, 0)).sum() >= count) {
+                    return done(result());
+                }
+                for (BlockPos p : all) { // the same lies in there already: it waits for that and adds its own
+                    if (in() > 0 && !oven(p).getItem(0).isEmpty() && kinds.containsKey(Things.id(oven(p).getItem(0)))) {
+                        loaded.add(p);
+                    }
+                }
                 boolean fuel = fuel() != null;
                 if (Acts.freeSlots() > 0) {
                     at = all.stream()
@@ -1441,6 +1449,7 @@ final class Works {
             private final Set<BlockPos> bad = new HashSet<>();
             private int step, tools, earth;
             private int thought;
+            private boolean left;
             private final Set<Long> goals = new HashSet<>();
             private final Set<Long> been = new HashSet<>();
             private Vec3 heading;
@@ -1517,6 +1526,12 @@ final class Works {
                     step = 0;
                     return Job.pause(0);
                 }
+                if (dug >= count) {
+                    Job tidy = Multa.cur.litter.tidy(); // down from its scaffolding, and the scaffolding with it
+                    if (tidy != null) {
+                        return tidy;
+                    }
+                }
                 if (dug >= count && loose > 0) {
                     return collect();
                 }
@@ -1576,6 +1591,17 @@ final class Works {
                     }
                 }
                 double far = at == null ? 99 : Math.hypot(at.getX() - here().getX(), at.getZ() - here().getZ());
+                if (wood && far > 6) {
+                    Job tidy = Multa.cur.litter.tidy();
+                    if (tidy != null) {
+                        return tidy;
+                    }
+                }
+                if (!wood && !left && Things.clean(name).matches("dirt|coarse_dirt|grass_block|sand|red_sand|gravel|stone|cobblestone|andesite|diorite|granite") && Litter.home(here())) { // nobody digs holes into his own garden
+                    left = true;
+                    Companion.log("does not dig " + name + " at home: goes further out for it");
+                    return explore(null, null, 48);
+                }
                 if (loose > 0
                         && (far > (wood ? 6 : 4)
                                 || Multa.cur.loot.behind(wood ? 8 : 5)
@@ -1593,6 +1619,8 @@ final class Works {
                         return mine("dirt", Math.min(16, hangs), 1, false);
                     }
                     step = 1;
+                    BlockPos aim = at;
+                    Multa.cur.glow.aim(aim, () -> !Acts.level().getBlockState(aim).isAir());
                     return Acts.reach(at, true);
                 }
                 if (trips++ >= (wood ? patience + 4 : patience)) {
@@ -3341,12 +3369,13 @@ final class Works {
             return new Job() {
                 private int time;
                 private Job child;
+                private boolean sleeps;
 
                 @Override
                 public String tick() {
                     if (++time > seconds * 20 && seconds > 0) {
                         cancel();
-                        return "ok: guarded for " + seconds + " seconds, killed " + sentry.killed + " monsters";
+                        return "ok: guarded for " + seconds + " seconds, killed " + sentry.killed() + " monsters";
                     }
                     if (sentry.fights()) {
                         return null;
@@ -3357,6 +3386,11 @@ final class Works {
                             sentry.halt();
                         }
                     }
+                    if (child == null && time % 40 == 0 && Night.wanted() && Multa.cur.nights.due()) { // a player lies in bed: with a guard on its feet the night would not end
+                        sentry.halt();
+                        sleeps = true;
+                        child = Multa.cur.nights.job(true);
+                    }
                     if (child == null) {
                         sentry.walks();
                         return null;
@@ -3365,7 +3399,10 @@ final class Works {
                     if (r != null) {
                         child = null;
                         Acts.still();
-                        care.ended(r);
+                        if (!sleeps) {
+                            care.ended(r);
+                        }
+                        sleeps = false;
                     }
                     return null;
                 }
@@ -3382,7 +3419,7 @@ final class Works {
 
                 @Override
                 public String progress() {
-                    return child != null && !sentry.fighting() ? care.progress() : sentry.progress();
+                    return child != null && !sentry.fighting() ? sleeps ? child.progress() : care.progress() + "; " + sentry.killed() + " monsters killed" : sentry.progress();
                 }
             };
         }
@@ -3391,18 +3428,23 @@ final class Works {
             private Job walk, pick;
             private Acts.Fight fight;
             private LivingEntity foe, skip;
-            private int time, killed, rest, skipped;
+            private int time, rest, skipped;
+            private final int start = Sentry.slain();
+
+            private int killed() {
+                return Sentry.slain() - start;
+            }
 
             @Override
             public String tick() {
                 if (++time > seconds * 20 && seconds > 0) {
                     cancel();
-                    return "ok: guarded for " + seconds + " seconds, killed " + killed + " monsters";
+                    return "ok: guarded for " + seconds + " seconds, killed " + killed() + " monsters";
                 }
                 ServerPlayer friend = who.isEmpty() ? null : player(who);
                 if (follow != null && (friend == null || friend.level() != Acts.level())) {
                     cancel();
-                    return FAILED + who + " is gone; killed " + killed + " monsters";
+                    return FAILED + who + " is gone; killed " + killed() + " monsters";
                 }
                 BlockPos spot = friend != null ? friend.blockPosition() : fixed;
                 if (fight != null) {
@@ -3411,9 +3453,7 @@ final class Works {
                     if (r == null) {
                         return null;
                     }
-                    if (Job.ok(r)) {
-                        killed++;
-                    } else { // not again at once, or it would never get back to its post
+                    if (!Job.ok(r)) { // not again at once, or it would never get back to its post
                         skip = foe;
                         skipped = time + 100;
                     }
@@ -3483,7 +3523,7 @@ final class Works {
 
             @Override
             public String progress() {
-                return killed + " monsters killed";
+                return killed() + " monsters killed";
             }
         };
     }
@@ -3531,6 +3571,9 @@ final class Works {
 
             private boolean due(int i) {
                 Step s = steps.get(i);
+                if (s.tool.equals("sleep") && !Mine.Work.night()) {
+                    return false; // by day the game lets nobody sleep
+                }
                 if (Supply.sells(s) && s.when.isEmpty() && Acts.level().getOverworldClockTime() % 24000 >= 12000) {
                     return false; // villagers sleep; it stays due for the morning
                 }
@@ -3568,7 +3611,7 @@ final class Works {
                 Companion.log("repeat list, step " + (turn[0] + 1) + " of " + steps.size() + ", " + now.tool + " -> " + Tools.cut(r, 160));
                 useful |= ok && !now.tool.matches("go_to|equip|sleep|light_up");
                 away |= now.tool.equals("go_to") && ok;
-                boolean waits = r.matches("(?s).*(nothing ripe|nothing lies|no free place|no place within|fewer than two|nothing was biting|nothing to smelt|could not pay|sold out|asleep|by day|only at night|material for only|none of it|nothing to craft|not enough).*");
+                boolean waits = r.matches("(?s).*(nothing ripe|nothing lies|no free place|no place within|fewer than two|nothing was biting|nothing to smelt|could not pay|asked nobody else|your bag has none of it|sold out|asleep|by day|only at night|material for only|none of it|nothing to craft|not enough).*");
                 fails[turn[0]] = ok ? 0 : fails[turn[0]] + 1;
                 tries[turn[0]] += ok ? 0 : 1;
                 if (ok && now.every > 0) {
@@ -3706,8 +3749,11 @@ final class Works {
                         sentry.halt();
                     }
                     int got = gained().values().stream().mapToInt(n -> n).sum();
-                    Job need = care.next();
-                    if (need != null) {
+                    Job tidy = Multa.cur.litter.tidy(), need = tidy != null ? null : care.next();
+                    if (tidy != null) {
+                        part = "fetch";
+                        child = tidy;
+                    } else if (need != null) {
                         before = bag();
                         part = "care";
                         child = need;
@@ -3743,6 +3789,13 @@ final class Works {
                         java.util.function.Supplier<Job> it = () -> Tools.start(now.tool, now.args.deepCopy(), Settings.now.level);
                         child = now.tool.matches("mine|get|fish") && Upkeep.unfit() ? Mine.byDay(it, null) : it.get(); // the dark is not for somebody without armour
                     }
+                }
+                if (part.equals("work") && time % 100 == 0 && Mine.Work.night() && Acts.me().onGround() && steps.stream().noneMatch(s -> s.when.equals("night"))
+                        && !steps.get(turn[0]).tool.equals("sleep") && Multa.cur.nights.due()) { // a long step does not keep it up: it goes on in the morning
+                    child.cancel();
+                    Acts.still();
+                    part = "fetch";
+                    child = Multa.cur.nights.job(true);
                 }
                 String r = child.tick();
                 if (r == null) {

@@ -13,7 +13,22 @@ final class Sentry {
 
     final BlockPos spot;
     final int ring;
-    int killed;
+    private final int start = slain();
+
+    /** Monsters it has ever killed, by whatever way: the game itself counts them. */
+    static int slain() {
+        var stats = Acts.me().getStats();
+        int n = 0;
+        for (var type : net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE) {
+            n += type.getCategory() == net.minecraft.world.entity.MobCategory.MONSTER ? stats.getValue(net.minecraft.stats.Stats.ENTITY_KILLED.get(type)) : 0;
+        }
+        return n;
+    }
+
+    int killed() {
+        return slain() - start;
+    }
+
 
     private Acts.Walk walk;
     private Job gate;
@@ -47,8 +62,7 @@ final class Sentry {
                 return true;
             }
             if (Job.ok(r)) {
-                killed++;
-                Companion.log("sentry at " + Things.at(spot) + ": " + Things.id(foe) + " gone, " + killed + " so far");
+                Companion.log("sentry at " + Things.at(spot) + ": " + Things.id(foe) + " gone, " + killed() + " so far");
             } else { // not again at once, or it would never get on with its round
                 fight.cancel();
                 skipped.put(foe.getId(), time + 200);
@@ -198,6 +212,6 @@ final class Sentry {
 
     String progress() {
         return (fight != null ? "fighting a " + Things.id(foe) : rests ? "resting at its post, health " + Math.round(Acts.me().getHealth()) : ring > 0 ? "walking its round, " + ring + " blocks around " + Things.at(spot) : "standing at its post")
-                + "; " + killed + " monsters killed";
+                + "; " + killed() + " monsters killed";
     }
 }

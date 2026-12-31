@@ -46,6 +46,16 @@ final class Doors {
         }
     }
 
+    /** A trapdoor in the way, whichever way it hangs; one it has opened is shut again later, one it has shut stays shut. */
+    void turn(BlockPos p) {
+        use(p);
+        if (isOpen(Acts.level().getBlockState(p))) {
+            opened.put(p.immutable(), time);
+        } else {
+            opened.remove(p);
+        }
+    }
+
     private static BlockPos lower(BlockPos p) {
         BlockState s = Acts.level().getBlockState(p);
         return (s.getBlock() instanceof DoorBlock && s.getValue(BlockStateProperties.DOUBLE_BLOCK_HALF) == DoubleBlockHalf.UPPER ? p.below() : p).immutable();

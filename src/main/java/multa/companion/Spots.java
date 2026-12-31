@@ -104,6 +104,28 @@ final class Spots {
         return "ok: " + (fresh ? "remembered" : "changed") + (s.place.isEmpty() ? "" : " for " + s.place) + ": " + s.line() + ". go_to finds it by this name";
     }
 
+    /** How far its home is, when that is out of sight: an empty text at home. */
+    static String away() {
+        BlockPos me = Works.here();
+        return Settings.world.places().entrySet().stream()
+                .filter(e -> e.getValue().dimension.equals(here()) && !e.getKey().contains("mine") && !middle(e.getValue()).closerThan(me, 40))
+                .filter(e -> Settings.world.places().values().stream().noneMatch(o -> o.dimension.equals(here()) && middle(o).closerThan(me, 40)))
+                .min(Comparator.comparingDouble(e -> me.distSqr(middle(e.getValue()))))
+                .map(e -> Math.round(Math.sqrt(me.distSqr(middle(e.getValue())))) + " blocks away from " + e.getKey() + ": go_to there first if that is where it should be").orElse("");
+    }
+
+    /** What it was told about a chest, in words. */
+    static String about(BlockPos chest) {
+        String at = Things.at(chest);
+        return String.join(" ", all().stream().filter(s -> s.at.equals(at) && s.dimension.equals(here())).map(s -> s.name + " " + s.what).toList());
+    }
+
+    /** What belongs into a chest, from an order to sort. */
+    static void chest(BlockPos at, String items) {
+        all().removeIf(s -> s.at.equals(Things.at(at)) && s.dimension.equals(here()) && s.name.startsWith("chest for "));
+        add("", "chest for " + items.trim() + " " + Things.at(at), Things.at(at), "here belongs: " + items.trim());
+    }
+
     static String remove(String name) {
         boolean gone = all().removeIf(x -> Things.clean(x.name).equals(Things.clean(name)));
         Multa.cur.brain.save();

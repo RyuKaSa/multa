@@ -130,14 +130,20 @@ public final class Guard {
     /** The protected place around this position, or null. */
     static Settings.Place at(Level level, BlockPos pos) {
         String d = dimension(level);
-        for (Settings.Place p : Settings.world.places.values()) {
-            if (p.radius > 0 && !Life.mine(p, d)
+        for (var e : Settings.world.places.entrySet()) {
+            Settings.Place p = e.getValue();
+            if (p.radius > 0 && !Life.mine(p, d) && !(p.known() && pit(e.getKey())) // a mine is there to be dug; what people set in it stays all the same
                     && p.dimension.equals(d)
                     && pos.distSqr(new BlockPos(p.x, p.y, p.z)) <= (double) p.radius * p.radius) {
                 return p;
             }
         }
         return null;
+    }
+
+    /** Named as a place to dig: mine, my_mine, iron mine, quarry. */
+    static boolean pit(String name) {
+        return ("_" + Things.clean(Settings.name(name)) + "_").matches(".*_(mine|mines|quarry|mining|mineshaft)(_.*|\\d+_)");
     }
 
     /** What to call it, or null. The places of the others count as well, but their names stay their own. */
@@ -191,7 +197,7 @@ public final class Guard {
         if (state.is(BlockTags.LOGS)) {
             return tree(level, pos) || fallen(level, pos) ? null : "this wood is not part of a living tree, so it could be a building";
         }
-        return natural(state) ? null : "blocks like this do not grow in nature, so it could be a building";
+        return natural(state) ? null : "blocks like this (" + Things.id(state) + ") do not grow in nature, so it could be a building";
     }
 
     private static final Set<String> WILD = Set.of(

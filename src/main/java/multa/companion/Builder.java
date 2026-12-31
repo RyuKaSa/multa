@@ -933,17 +933,11 @@ final class Builder extends Job.Script {
 
     /** Edges of light around the place, so that everybody sees where it will stand. */
     static void outline(Map<BlockPos, BlockState> plan) {
-        if (plan.isEmpty()) {
-            return;
-        }
-        int[] a = {Integer.MAX_VALUE, Integer.MAX_VALUE, Integer.MAX_VALUE}, b = {Integer.MIN_VALUE, Integer.MIN_VALUE, Integer.MIN_VALUE};
-        for (BlockPos p : plan.keySet()) {
-            int[] v = {p.getX(), p.getY(), p.getZ()};
-            for (int i = 0; i < 3; i++) {
-                a[i] = Math.min(a[i], v[i]);
-                b[i] = Math.max(b[i], v[i] + 1);
-            }
-        }
+        plan.keySet().stream().reduce(BlockPos::min).ifPresent(low -> outline(low, plan.keySet().stream().reduce(BlockPos::max).orElse(low), ParticleTypes.END_ROD));
+    }
+
+    static void outline(BlockPos low, BlockPos high, net.minecraft.core.particles.ParticleOptions light) {
+        int[] a = {low.getX(), low.getY(), low.getZ()}, b = {high.getX() + 1, high.getY() + 1, high.getZ() + 1};
         for (int i = 0; i < 3; i++) {
             int j = (i + 1) % 3, k = (i + 2) % 3;
             for (int s = 0; s < 4; s++) {
@@ -952,7 +946,7 @@ final class Builder extends Job.Script {
                     q[i] = v;
                     q[j] = (s & 1) == 0 ? a[j] : b[j];
                     q[k] = (s & 2) == 0 ? a[k] : b[k];
-                    Acts.level().sendParticles(ParticleTypes.END_ROD, q[0], q[1], q[2], 1, 0, 0, 0, 0);
+                    Acts.level().sendParticles(light, q[0], q[1], q[2], 1, 0, 0, 0, 0);
                 }
             }
         }

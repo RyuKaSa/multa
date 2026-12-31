@@ -76,7 +76,7 @@ final class Upkeep {
         if (Works.bare() || Acts.level().getOverworldClockTime() % 24000 > 4000 || meals() < 4 || Acts.me().getHealth() < 16) {
             return null; // first something to wear, then far away for wool
         }
-        Multa.cur.bedded = now + 1200;
+        Multa.cur.bedded = now + 24000; // one search a day
         return starts("wool for a bed", Survival.sheep(spot));
     }
 
@@ -314,7 +314,7 @@ final class Upkeep {
     private void tell(String what, String why) {
         long now = Acts.level().getGameTime();
         Map<String, Long> said = quiet ? hush : Multa.cur.brain.complaints(); // the work begins anew after every interruption, the complaint does not
-        if (now - said.getOrDefault(what, -99999L) > 24000) {
+        if (now - said.getOrDefault(what, -99999L) > 72000) {
             said.put(what, now);
             Companion.log("looks after itself, but: " + why);
             if (quiet) {

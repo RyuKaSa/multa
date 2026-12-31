@@ -69,6 +69,8 @@ final class Multa {
     final Trail trail = new Trail();
     final Doors doors = new Doors();
     final Loot loot = new Loot();
+    final Litter litter = new Litter();
+    final Glow glow = new Glow();
     /** Fetching what a creature left that it had to fight in between. */
     private Job spoils;
     private int fetching;
@@ -471,9 +473,7 @@ final class Multa {
         trail.tick();
         doors.tick();
         loot.tick();
-        if (shownFor > 0 && shownFor-- % 15 == 0) {
-            Builder.outline(shown);
-        }
+        glow.tick();
         dams();
         if (!burns() && !(Settings.now.level <= 2 && sinks()) && !breathes() && !chokes() && !reflex()) {
             brain.tick();
@@ -500,10 +500,7 @@ final class Multa {
 
     /** What it is building right now, or null. */
     Builder.Site site;
-    /** A place shown to the players with lights. */
-    Map<net.minecraft.core.BlockPos, net.minecraft.world.level.block.state.BlockState> shown;
 
-    int shownFor;
 
     private Acts.Dig freeing;
 
@@ -850,13 +847,13 @@ final class Multa {
                 boolean creeper = Things.id(m).equals("creeper");
                 double far = m.distanceTo(body);
                 return Acts.Fight.dares() && (creeper || shoots(m) && far < 16)
-                        && unreachable.getOrDefault(m.getId(), 0) <= body.tickCount
+                        && unreachable.getOrDefault(m.getId(), 0) <= body.tickCount && !spares(m)
                         && (body.containerMenu == body.inventoryMenu || far < 8)
                         && !(now != null && Things.id(now).equals("creeper") && !creeper)
                         && (now == null || !now.isAlive() || m == now || creeper && !Things.id(now).equals("creeper") || far < now.distanceTo(body) - 3);
             });
             if (e != null && !Things.id(e).equals("creeper")) { // a creeper further away still comes before a skeleton close by
-                LivingEntity c = Works.hostile(24, m -> Things.id(m).equals("creeper") && Acts.Fight.dares() && unreachable.getOrDefault(m.getId(), 0) <= body.tickCount
+                LivingEntity c = Works.hostile(24, m -> Things.id(m).equals("creeper") && Acts.Fight.dares() && unreachable.getOrDefault(m.getId(), 0) <= body.tickCount && !spares(m)
                         && (body.containerMenu == body.inventoryMenu || m.distanceTo(body) < 8));
                 e = c != null ? c : e;
             }
@@ -896,6 +893,8 @@ final class Multa {
             } else {
                 Companion.log("leaves the " + Things.id(hunt.target) + ": " + (r == null ? "it takes too long" : r.replace(Job.FAILED, "")));
                 unreachable.put(hunt.target.getId(), body.tickCount + 300);
+                int n = given.merge(hunt.target.getId(), 1, Integer::sum);
+                spared.put(hunt.target.getId(), body.tickCount + Math.min(6000, 300 << Math.min(n - 1, 5)));
                 hunt.cancel();
             }
             hunt = null;
@@ -969,6 +968,12 @@ final class Multa {
 
     private int defended;
     private final Map<Integer, Integer> unreachable = new HashMap<>();
+    /** Those it went after in vain, how often, and until when it does not go after them again. It still defends itself against them. */
+    private final Map<Integer, Integer> spared = new HashMap<>(), given = new HashMap<>();
+
+    private boolean spares(LivingEntity m) {
+        return spared.getOrDefault(m.getId(), 0) > body.tickCount;
+    }
     /** The last tick in which a job of its own was fighting, so that two fights never pull at the same body. */
     int fights;
 

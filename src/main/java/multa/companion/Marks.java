@@ -144,11 +144,7 @@ final class Marks {
             b = up(a, b);
         }
         if (Guard.dimension(Acts.level()).equals(dimension)) { // everybody sees it
-            Map<BlockPos, net.minecraft.world.level.block.state.BlockState> lights = new HashMap<>();
-            lights.put(a, null);
-            lights.put(b, null);
-            Multa.cur.shown = lights;
-            Multa.cur.shownFor = 600;
+            Multa.cur.glow.box(a, b, 30);
         }
         return "ok: marked " + n + " at " + m.at + (pair == null ? "" : ". The box between " + pair.name + " and " + n + " goes from " + Things.at(a) + " to " + Things.at(b) + " (" + (b.getX() - a.getX() + 1) + " by " + (b.getZ() - a.getZ() + 1) + ", " + (b.getY() - a.getY() + 1) + " high)")
                 + "; shown with lights for half a minute";

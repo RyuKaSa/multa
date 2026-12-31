@@ -80,6 +80,83 @@ final class Market {
         };
     }
 
+    private static final java.util.regex.Pattern BOOKS = java.util.regex.Pattern.compile(".*(book|efficiency|unbreaking|mending|fortune|silk|sharpness|protection|looting|power|infinity|feather|respiration|aqua|smite|bane|thorns|flame|punch|channeling|riptide|loyalty|impaling|sweeping|depth|frost|soul|knockback|fire).*");
+
+    /** What each trade deals in, both ways. */
+    private static final java.util.Map<String, String> DEALS = java.util.Map.ofEntries(
+            java.util.Map.entry("armorer", "coal|iron_ingot|lava_bucket|diamond|bell|shield|.*_(helmet|chestplate|leggings|boots)"),
+            java.util.Map.entry("butcher", "chicken|porkchop|rabbit|rabbit_stew|coal|cooked_(porkchop|chicken|rabbit|beef|mutton)|mutton|beef|dried_kelp_block|sweet_berries"),
+            java.util.Map.entry("cartographer", "paper|map|.*_map|glass_pane|compass|item_frame|.*banner|.*_banner_pattern"),
+            java.util.Map.entry("cleric", "rotten_flesh|redstone|gold_ingot|lapis_lazuli|rabbit_foot|glowstone|turtle_scute|glass_bottle|ender_pearl|nether_wart|experience_bottle"),
+            java.util.Map.entry("farmer", "wheat|potato|carrot|beetroot|bread|pumpkin|pumpkin_pie|apple|melon|melon_slice|cookie|suspicious_stew|cake|golden_carrot|glistering_melon_slice"),
+            java.util.Map.entry("fisherman", "string|coal|(cooked_)?(cod|salmon)|cod_bucket|tropical_fish|pufferfish|.*_boat|campfire|fishing_rod"),
+            java.util.Map.entry("fletcher", "stick|.*arrow|gravel|flint|bow|crossbow|string|feather|tripwire_hook"),
+            java.util.Map.entry("leatherworker", "leather|flint|rabbit_hide|turtle_scute|armadillo_scute|leather_.*|saddle"),
+            java.util.Map.entry("librarian", "paper|book|enchanted_book|bookshelf|lantern|ink_sac|glass|writable_book|clock|compass|name_tag|.*_candle"),
+            java.util.Map.entry("mason", "clay_ball|brick|stone|chiseled_stone_bricks|(polished_)?(granite|andesite|diorite)|.*dripstone.*|.*terracotta|quartz|quartz_.*"),
+            java.util.Map.entry("shepherd", ".*_(wool|dye|carpet|bed|banner)|shears|painting"),
+            java.util.Map.entry("toolsmith", "coal|iron_ingot|bell|flint|diamond|.*_(axe|pickaxe|shovel|hoe)"),
+            java.util.Map.entry("weaponsmith", "coal|iron_ingot|bell|flint|diamond|.*_(axe|sword|spear)"));
+
+    /** The trades that can deal in this at all; null when that cannot be told, for example for things of other mods. */
+    private static Set<String> likely(String want, String pay) {
+        if (BOOKS.matcher(want).matches()) {
+            return Set.of("librarian");
+        }
+        Set<String> out = null;
+        for (String x : new String[] {want, pay}) {
+            String item = Things.clean(x);
+            item = Recipes.exists(item) ? item : item.replaceAll("s$", "");
+            if (item.isEmpty() || item.equals("emerald") || !Recipes.exists(item) || item.contains(":")) {
+                continue;
+            }
+            Set<String> who = new HashSet<>();
+            for (var d : DEALS.entrySet()) {
+                if (item.matches(d.getValue())) {
+                    who.add(d.getKey());
+                }
+            }
+            if (who.isEmpty()) {
+                continue;
+            }
+            if (out == null) {
+                out = who;
+            } else {
+                out.retainAll(who);
+            }
+        }
+        return out == null || out.isEmpty() ? null : out;
+    }
+
+    /** The offer without the note that it is sold out. */
+    private static String plain(String offer) {
+        return offer.replace(" (sold out for now)", "");
+    }
+
+    /** What it shall not think of any more: "villagers", or those whose job, place or offers fit the words. "ignore": it does not go there either until told to look again. */
+    static String forget(String what, boolean ignore) {
+        boolean all = what.isBlank() || what.matches("(?i).*(villager|trader|trade|offer|everything|all).*");
+        List<String> words = words(what.replaceAll("s$", ""));
+        List<Seller> out = known().stream().filter(s -> all || fits(s.job, words) || s.at.equals(what.trim()) || s.offers.stream().anyMatch(o -> fits(o, words))).toList();
+        known().removeAll(out);
+        long until = ignore ? Long.MAX_VALUE / 2 : 0;
+        int shunned = 0;
+        for (LivingEntity e : Works.near("villager", 48)) {
+            String job = job(e);
+            if (job == null || !(all || fits(job, words) || out.stream().anyMatch(s -> s.id.equals(e.getStringUUID())))) {
+                continue;
+            }
+            if (ignore) {
+                shunned++;
+                Multa.cur.brain.unreached.put(e.getStringUUID(), until);
+            } else {
+                Multa.cur.brain.unreached.remove(e.getStringUUID());
+            }
+        }
+        Multa.cur.brain.save();
+        return "ok: forgot the offers of " + out.size() + " villagers" + (ignore ? "; I leave " + shunned + " of them here alone from now on" : "");
+    }
+
     private static List<Seller> known() {
         return Multa.cur.brain.sellers;
     }
@@ -150,7 +227,7 @@ final class Market {
                 if (walk == null || !aim.closerThan(e.blockPosition(), 4.1) && time % 20 == 0) {
                     cancel();
                     aim = e.blockPosition().immutable();
-                    walk = Acts.Walk.to(e);
+                    walk = Acts.Walk.to(e).steps();
                 }
                 String r = walk.tick();
                 if (r != null) {
@@ -226,6 +303,8 @@ final class Market {
             private String result;
             private int jobless, asleep, opens;
             private boolean started, second, went;
+            /** Only these need a visit, because it knows who deals in it; null: anybody. */
+            private Set<String> only, trades;
             private Seller going;
             private final Set<String> tried = new HashSet<>();
             private String dear;
@@ -244,8 +323,81 @@ final class Market {
                 boolean fits = s != null && !words.isEmpty() && s.offers.stream().anyMatch(o -> fits(o, words));
                 boolean pays = times > 0 && s != null && s.offers.stream().anyMatch(o -> payable(o, words, pay));
                 fits &= times == 0;
-                boolean book = want.matches(".*(book|efficiency|unbreaking|mending|fortune|silk|sharpness|protection|looting|power|infinity|feather|respiration|aqua|smite|bane|thorns|flame|punch|channeling|riptide|loyalty|impaling|sweeping|depth|frost|soul|knockback|fire).*");
+                boolean book = BOOKS.matcher(want).matches();
                 return far - (fits || pays ? 1000 : 0) - (book && "librarian".equals(job(e)) ? 500 : 0) + (s != null && !fits && !pays ? 100 : 0);
+            }
+
+            /** Whom it has to visit at all, from what it knows. A text when no way is needed. */
+            private String narrows() {
+                long now = Acts.level().getGameTime();
+                String here = Guard.dimension(Acts.level());
+                if (words.isEmpty()) {
+                    return null;
+                }
+                trades = likely(want, pay);
+                if (times == 0) {
+                    return null;
+                }
+                Set<String> can = new HashSet<>();
+                List<String> dears = new ArrayList<>();
+                boolean empty = false;
+                for (Seller s : known()) {
+                    if (!s.dimension.equals(here)) {
+                        continue;
+                    }
+                    for (String o : s.offers) {
+                        String[] p = plain(o).split(" -> ", 2);
+                        if (p.length < 2 || !fits(p[1], words) || !pay.isEmpty() && !fits(p[0], words(pay))) {
+                            continue;
+                        }
+                        if (!payable(plain(o), words, pay)) {
+                            dears.add(s.job + " at " + s.at + ": " + plain(o));
+                        } else if (!o.equals(plain(o)) && now - s.time < 3000) {
+                            empty = true;
+                            dears.add(s.job + " at " + s.at + ": " + o);
+                        } else {
+                            can.add(s.id);
+                        }
+                    }
+                }
+                if (!can.isEmpty()) {
+                    only = can;
+                    return null;
+                }
+                return dears.isEmpty() ? null : "found it, but could not pay any of these from the bag" + (empty ? ", or it is sold out for now" : "") + "; so I have asked nobody else: "
+                        + Tools.cut(String.join(" | ", dears), 500) + ". In the bag: " + paid(dears) + ". Get more first; again=true asks everybody anew";
+            }
+
+            private String paid(List<String> offers) {
+                Set<String> items = new java.util.TreeSet<>();
+                for (String o : offers) {
+                    for (String part : o.replaceFirst("^.*?: ", "").split(" -> ")[0].split(" \\+ ")) {
+                        items.add(part.replaceFirst("^\\d+ ", ""));
+                    }
+                }
+                return String.join(", ", items.stream().map(i -> Acts.have(i) + " " + i).toList());
+            }
+
+            /** Whether this one is worth the way. */
+            private boolean asks(LivingEntity e) {
+                if (again) {
+                    return true;
+                }
+                Seller s = memory(e);
+                if (only != null) {
+                    return only.contains(e.getStringUUID());
+                }
+                if (words.isEmpty() && s != null && Acts.level().getGameTime() - s.time < 24000) { // what it has read today it still knows
+                    read.add(s.line());
+                    done.add(e.getId());
+                    return false;
+                }
+                return trades == null || trades.contains(job(e)) || job(e).equals("wandering_trader") || !DEALS.containsKey(job(e));
+            }
+
+            private boolean shuns(LivingEntity e) {
+                long since = Multa.cur.brain.unreached.getOrDefault(e.getStringUUID(), -99999L), now = Acts.level().getGameTime();
+                return !again && (since > now || !words.isEmpty() && since > now - 24000); // whoever wants to know them all gets another try
             }
 
             private Job next(LivingEntity e, boolean ok) {
@@ -254,6 +406,7 @@ final class Market {
                     if (second) {
                         Multa.cur.brain.unreached.put(e.getStringUUID(), Acts.level().getGameTime());
                         missed.add(job(e) + " at " + Things.at(e.blockPosition()));
+                        Multa.cur.glow.trouble(e.blockPosition(), e.blockPosition().above());
                     }
                 }
                 at = null;
@@ -268,6 +421,10 @@ final class Market {
                 }
                 if (!started) {
                     started = true;
+                    String no = again ? null : narrows();
+                    if (no != null) {
+                        return no.startsWith("ok") ? done(no) : fail(no);
+                    }
                     if (!words.isEmpty() && times == 0 && !again) {
                         List<String> hits = new ArrayList<>();
                         for (Seller s : known()) {
@@ -305,7 +462,7 @@ final class Market {
                     List<LivingEntity> all = Stream.concat(Works.near("villager", 48).stream(), Works.near("wandering_trader", 48).stream()).distinct().toList();
                     jobless = (int) all.stream().filter(e -> job(e) == null).count();
                     asleep = (int) all.stream().filter(e -> job(e) != null && e.isSleeping() && !done.contains(e.getId())).count();
-                    List<LivingEntity> open = all.stream().filter(e -> job(e) != null && !e.isSleeping() && !done.contains(e.getId())).toList();
+                    List<LivingEntity> open = all.stream().filter(e -> job(e) != null && !e.isSleeping() && !done.contains(e.getId())).filter(this::asks).toList();
                     at = open.stream().filter(e -> !later.contains(e.getId())).min(Comparator.comparingDouble(this::order)).orElse(null);
                     if (at == null && !second && !open.isEmpty()) { // once more to those it could not reach: they may have come out
                         second = true;
@@ -313,7 +470,7 @@ final class Market {
                         at = open.stream().min(Comparator.comparingDouble(this::order)).orElse(null);
                     }
                     // whom it has read lately and who takes nothing that is in the bag, and whom it could not get to a moment ago: no walk to all of them again
-                    if (at != null && times > 0 && Multa.cur.brain.unreached.getOrDefault(at.getStringUUID(), -99999L) > Acts.level().getGameTime() - 6000) {
+                    if (at != null && shuns(at)) {
                         done.add(at.getId());
                         missed.add(job(at) + " at " + Things.at(at.blockPosition()));
                         at = null;
@@ -330,6 +487,10 @@ final class Market {
                         }
                         done.add(at.getId());
                         at = null;
+                        return Job.pause(0);
+                    }
+                    if (at == null && only != null && total == 0 && result == null) { // those it knew are gone or have changed their offers: then the others
+                        only = null;
                         return Job.pause(0);
                     }
                     if (at == null) {
@@ -479,7 +640,7 @@ final class Market {
                 }
                 String rest = more.isEmpty() ? "" : ". Also: " + String.join("; ", more);
                 if (read.isEmpty()) {
-                    return fail("read no offers within 48 blocks" + (more.isEmpty() ? ": no traders here" : rest));
+                    return fail(trades != null && !again ? "nobody within 48 blocks whose job deals in " + want + (pay.isEmpty() ? "" : " for " + pay) + " (that would be " + String.join(" or ", trades) + ")" + rest : "read no offers within 48 blocks" + (more.isEmpty() ? ": no traders here" : rest));
                 }
                 return words.isEmpty()
                         ? done("ok: " + String.join(" | ", read) + rest)
@@ -495,7 +656,7 @@ final class Market {
 
             @Override
             public String progress() {
-                return (read.isEmpty() ? "no offers read yet" : "read " + read.size() + " traders: " + String.join(" | ", read))
+                return (read.isEmpty() ? "no offers read on this walk yet" + (known().isEmpty() ? "" : ", but " + known().size() + " traders are remembered from before (place_memory)") : "read " + read.size() + " traders: " + String.join(" | ", read))
                         + (at == null ? "" : "; going to the " + job(at) + " at " + Things.at(at.blockPosition()));
             }
         };

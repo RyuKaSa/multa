@@ -196,6 +196,10 @@ final class Simple {
     /** Null if it is not understood. */
     private static List<Step> parse(String order, String who, String before) {
         Matcher m;
+        m = Pattern.compile("(?:please )?forget (?:about |ab |all about )?(everything|all (?:of )?(?:your |the |my )?mines|(?:your|the) mines|(?:all )?(?:your |the )?(?:chests|villagers))(?: please)?").matcher(order);
+        if (m.matches()) {
+            return List.of(tool(null, "forget", "what", m.group(1)));
+        }
         String once = order.replaceFirst(
                 "(,? (forever|endlessly|non-?stop|all day|without (stopping|an end|end|a break)|in a loop|again and again|until (i|you hear me) (say|tell you|tell) .*))+$",
                 "");

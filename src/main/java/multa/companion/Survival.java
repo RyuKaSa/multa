@@ -163,7 +163,7 @@ final class Survival {
                     }
                 }
                 if (stage == 1) {
-                    if (wool(Works.bag()) == null && light() && hunts++ < 12) {
+                    if (wool(Works.bag()) == null && light() && hunts++ < 5) {
                         if (Works.near("sheep", 48).stream().anyMatch(e -> Guard.spares(e) == null)) {
                             return Works.hunt("sheep", 1);
                         }

@@ -1,0 +1,14 @@
+package multa.companion.mixin;
+
+import java.util.List;
+import net.minecraft.world.inventory.AbstractContainerMenu;
+import net.minecraft.world.inventory.DataSlot;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.gen.Accessor;
+
+/** The numbers a window shows beside its slots: progress, fuel, energy. */
+@Mixin(AbstractContainerMenu.class)
+public interface MenuAccess {
+    @Accessor("dataSlots")
+    List<DataSlot> multa$data();
+}

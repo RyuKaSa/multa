@@ -154,6 +154,48 @@ final class Usage {
                 : null;
     }
 
+    /** What may be spent on each day until the end of the month, within the limit for a day. */
+    static double pace() {
+        LocalDate d = LocalDate.now();
+        int left = d.lengthOfMonth() - d.getDayOfMonth() + 1;
+        double month = Settings.now.dollarsPerMonth - month().dollars + today().dollars;
+        return Math.max(0, Math.min(Settings.now.dollarsPerDay, month / left));
+    }
+
+    /** What the multas do by themselves, planning and talking, may take half of the day; the other half is kept for what players want. */
+    static boolean spare() {
+        return Multa.cur != null && Keys.hasOwn(Multa.cur.is.player) ? over(Multa.cur) == null : today().dollars < pace() / 2;
+    }
+
+    private static double talked;
+    private static int talks;
+
+    static void talk(double dollars) {
+        talked += dollars;
+        talks++;
+    }
+
+    /** What one answer in a talk costs, measured. */
+    static double talk() {
+        return Math.max(0.00002, (talked + 0.002) / (talks + 10));
+    }
+
+    static List<String> outlook() {
+        LocalDate d = LocalDate.now();
+        double month = month().dollars, week = 0;
+        int days = 0;
+        for (int i = 1; i <= 7; i++) {
+            Sum s = DAYS.get(d.minusDays(i));
+            week += s == null ? 0 : s.dollars;
+            days += s == null ? 0 : 1;
+        }
+        double each = Math.max(today().dollars, days == 0 ? 0 : week / days), left = Math.max(0, Settings.now.dollarsPerMonth - month);
+        return List.of(
+                String.format(Locale.ROOT, "This month: $%.3f of $%s spent, $%.3f left for %d days. Today: $%.4f of $%s.", month, Settings.now.dollarsPerMonth, left, d.lengthOfMonth() - d.getDayOfMonth() + 1, today().dollars, Settings.now.dollarsPerDay),
+                each == 0 ? "Nothing was spent lately." : String.format(Locale.ROOT, "At this pace ($%.4f a day) that lasts %d days.", each, (int) Math.min(999, left / each)),
+                String.format(Locale.ROOT, "By themselves they spend at most $%.4f a day now; the rest is kept for you. Change the limits with /multa budget <a day> <a month>.", pace() / 2));
+    }
+
     static List<String> server() {
         Runtime r = Runtime.getRuntime();
         long mb = 1024 * 1024;

@@ -26,6 +26,10 @@ import net.neoforged.neoforge.network.registration.NetworkRegistry;
 /** The part that is only for NeoForge. */
 @Mod("multa")
 public final class Platform {
+    static String version() {
+        return net.neoforged.fml.ModList.get().getModContainerById("multa").map(m -> m.getModInfo().getVersion().toString()).orElse("?");
+    }
+
     static Path game() {
         return FMLPaths.GAMEDIR.get();
     }

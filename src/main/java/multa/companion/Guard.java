@@ -30,6 +30,7 @@ import net.minecraft.world.entity.monster.Enemy;
 import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.core.Direction;
 import net.minecraft.world.level.block.LeavesBlock;
 import net.minecraft.world.level.block.state.BlockState;
 
@@ -117,22 +118,41 @@ public final class Guard {
         return set != null && set.contains(pos.asLong());
     }
 
+    /** Placed by a multa. */
+    static boolean own(Level level, BlockPos pos) {
+        return in(OWN, level, pos);
+    }
+
     static boolean byPeople(Level level, BlockPos pos) {
         return in(PEOPLE, level, pos);
     }
 
-    /** The name of the protected place around this position, or null. */
-    static String place(Level level, BlockPos pos) {
+    /** The protected place around this position, or null. */
+    static Settings.Place at(Level level, BlockPos pos) {
         String d = dimension(level);
-        for (Map.Entry<String, Settings.Place> e : Settings.world.places.entrySet()) {
-            Settings.Place p = e.getValue();
-            if (p.radius > 0
+        for (Settings.Place p : Settings.world.places.values()) {
+            if (p.radius > 0 && !Life.mine(p, d)
                     && p.dimension.equals(d)
                     && pos.distSqr(new BlockPos(p.x, p.y, p.z)) <= (double) p.radius * p.radius) {
-                return e.getKey();
+                return p;
             }
         }
         return null;
+    }
+
+    /** What to call it, or null. The places of the others count as well, but their names stay their own. */
+    static String place(Level level, BlockPos pos) {
+        Settings.Place p = at(level, pos);
+        if (p == null) {
+            return null;
+        }
+        return !p.known()
+                ? "a place of another multa"
+                : Settings.world.places.entrySet().stream()
+                        .filter(e -> e.getValue() == p)
+                        .map(e -> Settings.name(e.getKey()))
+                        .findFirst()
+                        .orElse("a place");
     }
 
     /** Why this block must stay, or null if it may be broken. */
@@ -141,7 +161,11 @@ public final class Guard {
         if (state.isAir()) {
             return null;
         }
-        if (state.hasBlockEntity()) {
+        Builder.Site site = Builder.site();
+        if (site != null && site.keeps(pos)) {
+            return "it is part of what I am building";
+        }
+        if (state.hasBlockEntity() && !(state.getBlock() instanceof net.minecraft.world.level.block.BedBlock && in(OWN, level, pos))) { // its own bed it may take along again
             return "it holds things or has something written in it";
         }
         if (pos.equals(crop)) {
@@ -157,11 +181,15 @@ public final class Guard {
         if (byPeople(level, pos)) {
             return "a player placed it";
         }
+        String others = Village.others(level, pos);
+        if (others != null) {
+            return others;
+        }
         if (in(OWN, level, pos)) {
             return null;
         }
         if (state.is(BlockTags.LOGS)) {
-            return tree(level, pos) ? null : "this wood is not part of a living tree, so it could be a building";
+            return tree(level, pos) || fallen(level, pos) ? null : "this wood is not part of a living tree, so it could be a building";
         }
         return natural(state) ? null : "blocks like this do not grow in nature, so it could be a building";
     }
@@ -240,15 +268,57 @@ public final class Guard {
             "chorus_flower",
             "sea_pickle",
             "infested_stone",
-            "infested_deepslate");
+            "infested_deepslate",
+            // caves and plants of the newer versions
+            "cinnabar",
+            "sulfur",
+            "sulfur_spike",
+            "potent_sulfur",
+            "icicle",
+            "ice_crystal",
+            "brittle_ice",
+            "azalea",
+            "flowering_azalea",
+            "big_dripleaf",
+            "big_dripleaf_stem",
+            "small_dripleaf",
+            "small_amethyst_bud",
+            "medium_amethyst_bud",
+            "large_amethyst_bud",
+            "spore_blossom",
+            "shelf_mushroom",
+            "red_shrub",
+            "pale_moss_carpet",
+            "mangrove_roots",
+            "muddy_mangrove_roots",
+            "shroomlight",
+            "weeping_vines",
+            "weeping_vines_plant",
+            "twisting_vines",
+            "twisting_vines_plant",
+            "crimson_fungus",
+            "warped_fungus",
+            "podzol",
+            "mycelium",
+            "wildflowers",
+            "pink_petals",
+            "lilac",
+            "rose_bush",
+            "peony",
+            "sunflower",
+            "bamboo_sapling",
+            "netherrack",
+            "melon_stem",
+            "pumpkin_stem");
 
-    private static boolean natural(BlockState s) {
+    static boolean natural(BlockState s) {
         return s.is(BlockTags.BASE_STONE_OVERWORLD)
                 || s.is(BlockTags.BASE_STONE_NETHER)
                 || s.is(BlockTags.DIRT)
                 || s.is(BlockTags.SAND)
                 || s.is(BlockTags.GRASS_BLOCKS)
-                || Things.id(s).matches(".*_ore|ancient_debris")
+                || Things.ore(s)
+                || Things.rock(s)
                 || s.is(BlockTags.LEAVES) && !s.getValueOrElse(LeavesBlock.PERSISTENT, false)
                 || s.is(BlockTags.FLOWERS)
                 || s.is(BlockTags.SMALL_FLOWERS)
@@ -267,6 +337,29 @@ public final class Guard {
     }
 
     /** Wood counts as a tree if leaves that grew by themselves hang on it. */
+    /** A stump or a trunk lying on the ground, as they are in nature: what is left of a tree somebody has cut as well. Few logs, and nothing made by hand anywhere near. */
+    private static boolean fallen(Level level, BlockPos start) {
+        java.util.List<BlockPos> logs = new java.util.ArrayList<>(java.util.List.of(start));
+        for (int i = 0; i < logs.size(); i++) {
+            for (Direction d : Direction.values()) {
+                BlockPos p = logs.get(i).relative(d);
+                if (level.isLoaded(p) && level.getBlockState(p).is(BlockTags.LOGS) && !logs.contains(p)) {
+                    logs.add(p);
+                    if (logs.size() > 16) {
+                        return false;
+                    }
+                }
+            }
+        }
+        for (BlockPos p : BlockPos.betweenClosed(start.offset(-10, -4, -10), start.offset(10, 6, 10))) {
+            BlockState s = level.isLoaded(p) ? level.getBlockState(p) : null;
+            if (s != null && !s.isAir() && s.getFluidState().isEmpty() && !s.is(BlockTags.LOGS) && !s.getCollisionShape(level, p).isEmpty() && (!natural(s) || Things.id(s).contains("cobble"))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     static boolean tree(Level level, BlockPos start) {
         ArrayDeque<BlockPos> open = new ArrayDeque<>(Set.of(start));
         Set<BlockPos> seen = new HashSet<>(open);
@@ -288,6 +381,11 @@ public final class Guard {
         return false;
     }
 
+    /** The same for a blow that the model itself has decided on: players and other multas are its own decision, as long as the rule allows it. */
+    static String forbids(Entity e) {
+        return e instanceof Player && Settings.now.hits ? null : spares(e);
+    }
+
     /** Why this creature must be left alone, or null. */
     static String spares(Entity e) {
         if (!(e instanceof LivingEntity) || e instanceof ArmorStand) {
@@ -297,7 +395,7 @@ public final class Guard {
             return e.hasCustomName() ? "it has a name, so it belongs to someone" : null;
         }
         if (e instanceof Player) {
-            return "players are never attacked";
+            return "players are not attacked like monsters";
         }
         if (!(e instanceof Animal)
                 && !Things.id(e).matches("squid|glow_squid|cod|salmon|tropical_fish|pufferfish|bat")) {
@@ -308,8 +406,27 @@ public final class Guard {
                 || e instanceof AbstractHorse h && h.isTamed()) {
             return "it belongs to someone";
         }
+        String farm = farmed(e.level(), e.blockPosition(), 0);
+        if (farm != null) {
+            return "it lives within " + FARM + " blocks of " + farm + ", so it may belong to a farm; that is never allowed, whoever asks";
+        }
         String place = place(e.level(), e.blockPosition());
         return place == null ? null : "it is one of the animals at " + place;
+    }
+
+    /** No animal is killed so near to anything that has a name, whatever that place protects otherwise. No rule and no order changes this. */
+    static final int FARM = 100;
+
+    /** The named place that is so near (and some more), at any height, or null. */
+    static String farmed(Level level, BlockPos pos, int more) {
+        String d = dimension(level);
+        for (var e : Settings.world.places.entrySet()) {
+            Settings.Place p = e.getValue();
+            if (p.dimension.equals(d) && Math.hypot(pos.getX() - p.x, pos.getZ() - p.z) <= FARM + more) {
+                return p.known() ? Settings.name(e.getKey()) : "a place of another multa";
+            }
+        }
+        return null;
     }
 
     /** Why this item must not be used here, or null. Fire, lava and explosions reach further than the block they start on. */

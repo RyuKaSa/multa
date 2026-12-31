@@ -1,7 +1,6 @@
 package multa.companion;
 
 import com.google.gson.reflect.TypeToken;
-import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -14,6 +13,7 @@ import java.util.TreeMap;
 import java.util.function.Predicate;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.world.inventory.ContainerInput;
 import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.ItemStack;
@@ -32,35 +32,47 @@ final class Chests {
         Map<String, Integer> items = new TreeMap<>();
         int free;
         long time;
+        /** What a plain count does not tell: enchantments, wear, own names. */
+        List<String> special = new ArrayList<>();
     }
 
-    private static Map<String, Seen> known = new HashMap<>();
+    /** Every multa knows only what it has seen itself. */
+    private static Map<String, Seen> known() {
+        return Multa.cur.chests;
+    }
 
-    static void load() {
-        known = new HashMap<>();
-        try {
-            if (Files.exists(Settings.dir.resolve("chests.json"))) {
-                known = Settings.GSON.fromJson(
-                        Files.readString(Settings.dir.resolve("chests.json")),
-                        new TypeToken<HashMap<String, Seen>>() {}.getType());
-            }
-        } catch (Exception e) {
-            Companion.LOG.warn("chests.json is unreadable, starting with an empty memory", e);
-        }
+    static Map<String, Seen> load(String file) {
+        Map<String, Seen> m = Settings.read(file, new TypeToken<HashMap<String, Seen>>() {}.getType());
+        return m == null ? new HashMap<>() : m;
     }
 
     static void save() {
-        Settings.write(Settings.dir.resolve("chests.json"), Settings.GSON.toJson(known));
+        Settings.write(Settings.dir.resolve(Multa.cur.chestFile()), Settings.GSON.toJson(known()));
     }
 
     private static String key(BlockPos p) {
         return Guard.dimension(Acts.level()) + " " + Things.at(p);
     }
 
+    /** Also the terminal of a storage network: for everybody who uses it, it is a very big chest. */
+    static boolean isChest(BlockPos p) {
+        return isChest(Route.state(Acts.level(), p)) || Net.terminal(p);
+    }
+
     static boolean isChest(BlockState s) {
         return s.getBlock() instanceof ChestBlock
                 || s.getBlock() instanceof BarrelBlock
-                || s.getBlock() instanceof ShulkerBoxBlock;
+                || s.getBlock() instanceof ShulkerBoxBlock
+                || s.hasBlockEntity() && MODDED.matcher(Things.id(s)).matches();
+    }
+
+    /** Storage of other mods, by its name; everything else that opens can still be used by its position. */
+    private static final java.util.regex.Pattern MODDED = java.util.regex.Pattern.compile(
+            "[a-z0-9_.-]+:(?!.*(me_chest|ender_|terminal|controller|cable|pipe|bus|interface|charger|assembler|workbench|upgrade))(.*[_/])?(chest|barrel|crate|drawers?|shulker_box|strongbox|safe|storage_box)([_/].*)?");
+
+    /** Anything with a window and room for things in it: also machines, when a position is given. */
+    static boolean holds(BlockState s) {
+        return isChest(s) || s.hasBlockEntity();
     }
 
     /** Both halves of a big chest have one name: the smaller position. */
@@ -75,6 +87,12 @@ final class Chests {
 
     /** All containers around a position, nearest first. */
     static List<BlockPos> around(BlockPos middle, int radius) {
+        List<BlockPos> out = every(middle, radius);
+        out.removeIf(Life::foreign);
+        return out;
+    }
+
+    private static List<BlockPos> every(BlockPos middle, int radius) {
         List<BlockPos> out = new ArrayList<>();
         for (int x = middle.getX() - radius >> 4; x <= middle.getX() + radius >> 4; x++) {
             for (int z = middle.getZ() - radius >> 4; z <= middle.getZ() + radius >> 4; z++) {
@@ -83,7 +101,7 @@ final class Chests {
                     continue;
                 }
                 for (BlockEntity e : c.getBlockEntities().values()) {
-                    if (isChest(e.getBlockState()) && e.getBlockPos().closerThan(middle, radius)) {
+                    if ((isChest(e.getBlockState()) || Net.terminal(e.getBlockPos())) && e.getBlockPos().closerThan(middle, radius)) {
                         BlockPos p = one(e.getBlockPos());
                         if (!out.contains(p)) {
                             out.add(p);
@@ -128,33 +146,74 @@ final class Chests {
             }
             if (s.hasItem()) {
                 seen.items.merge(Things.id(s.getItem()), s.getItem().getCount(), Integer::sum);
+                if (seen.special.size() < 12
+                        && (s.getItem().isEnchanted()
+                                || s.getItem().isDamaged()
+                                || s.getItem().has(DataComponents.CUSTOM_NAME)
+                                || s.getItem().has(DataComponents.STORED_ENCHANTMENTS))) {
+                    seen.special.add(Tools.describe(s.getItem()));
+                }
             } else {
                 seen.free++;
             }
         }
+        if (Net.open() instanceof Net net) {
+            seen.items = net.contents();
+            seen.free = 999;
+            seen.special.clear();
+            List<String> makes = net.makes();
+            if (!makes.isEmpty()) {
+                seen.special.add("with the tool request it makes " + Tools.cut(String.join(", ", makes), 400));
+            }
+        }
         seen.time = Acts.level().getGameTime();
-        known.put(key(p), seen);
+        if (isChest(p)) { // what lies in a machine is work, not stock
+            known().put(key(p), seen);
+            Village.saw(p, key(p), seen);
+        }
         return seen;
     }
 
     static Seen seen(BlockPos p) {
-        return known.get(key(p));
+        return known().get(key(p));
+    }
+
+    /** Those it has opened in this dimension, with their contents cut to so many letters. */
+    static List<String> known(Predicate<BlockPos> where, int letters) {
+        String d = Guard.dimension(Acts.level()) + " ";
+        List<String> out = new ArrayList<>();
+        known().forEach((k, v) -> {
+            if (k.startsWith(d) && where.test(Things.pos(k.substring(d.length())))) {
+                out.add(k.substring(d.length()) + (letters == 0 ? "" : ": " + Tools.cut(Things.list(v.items), letters) + ago(v)));
+            }
+        });
+        return out;
+    }
+
+    /** What was taken down since is forgotten. */
+    static void tidy() {
+        String d = Guard.dimension(Acts.level()) + " ";
+        known().keySet().removeIf(k -> {
+            BlockPos p = k.startsWith(d) ? Things.pos(k.substring(d.length())) : null;
+            return p != null && Acts.level().isLoaded(p) && Acts.level().getBlockState(p).isAir();
+        });
     }
 
     static void forget(BlockPos p) {
-        known.remove(key(p));
+        known().remove(key(p));
     }
 
     /** Known containers of this dimension that held something like this, nearest first. */
     static List<Map.Entry<BlockPos, Integer>> with(Predicate<String> item) {
         String d = Guard.dimension(Acts.level()) + " ";
         List<Map.Entry<BlockPos, Integer>> out = new ArrayList<>();
-        known.forEach((k, v) -> {
+        tidy();
+        known().forEach((k, v) -> {
             int n = v.items.entrySet().stream()
                     .filter(e -> item.test(e.getKey()))
                     .mapToInt(Map.Entry::getValue)
                     .sum();
-            if (n > 0 && k.startsWith(d)) {
+            if (n > 0 && k.startsWith(d) && !Life.foreign(Things.pos(k.substring(d.length())))) {
                 out.add(Map.entry(Things.pos(k.substring(d.length())), n));
             }
         });
@@ -165,13 +224,36 @@ final class Chests {
     static String describe(BlockPos p) {
         Seen s = seen(p);
         String label = label(p);
-        return Things.id(Acts.level().getBlockState(p)) + " at " + Things.at(p)
+        return (Net.terminal(p) ? "storage network" + (Net.crafts(p) ? " with a crafting grid" : "") : Things.id(Acts.level().getBlockState(p))) + " at " + Things.at(p)
                 + (label.isEmpty() ? "" : " with the sign \"" + label + "\"") + ": "
-                + (s == null ? "not opened yet" : Things.list(s.items) + " (" + s.free + " free slots)");
+                + (s == null ? "not opened yet" : Things.list(s.items) + " (" + s.free + " free slots"
+                        + (s.special == null || s.special.isEmpty() ? "" : "; among them " + String.join("; ", s.special))
+                        + ago(s) + ")");
+    }
+
+    /** Somebody may have taken things out since then, so it says how old that is. */
+    static String ago(Seen s) {
+        long minutes = (Acts.level().getGameTime() - s.time) / 1200;
+        return minutes < 5 ? "" : "; seen " + (minutes < 120 ? minutes + " minutes" : minutes / 60 + " hours") + " ago";
     }
 
     /** Opens every container around once and writes down the contents. */
     static Job look(BlockPos middle, int radius) {
+        return look(middle, radius, false);
+    }
+
+    /** For an answer that says "none": where it has not looked yet. */
+    static String unopened() {
+        List<String> out = around(Acts.me().blockPosition(), 48).stream().filter(p -> seen(p) == null).map(Things::at).toList();
+        return out.isEmpty() ? "" : ". But " + out.size() + " around here you have never opened (" + String.join("; ", out.subList(0, Math.min(4, out.size()))) + "): inventories with refresh=true looks into them";
+    }
+
+    /** Is there any around that it has never looked into? */
+    static boolean unknown(BlockPos middle, int radius) {
+        return around(middle, radius).stream().anyMatch(p -> seen(p) == null);
+    }
+
+    static Job look(BlockPos middle, int radius, boolean fresh) {
         return new Job.Script() {
             private List<BlockPos> todo;
             private BlockPos open;
@@ -182,6 +264,7 @@ final class Chests {
             Job next() {
                 if (todo == null) {
                     todo = around(middle, radius);
+                    todo.removeIf(p -> fresh && seen(p) != null);
                 }
                 if (open != null) {
                     if (Job.ok(last)) {
@@ -195,6 +278,7 @@ final class Chests {
                 }
                 if (todo.isEmpty()) {
                     save();
+                    Used.save();
                     return done("ok: looked into " + seen + " containers"
                             + (problems.isEmpty() ? "" : "; " + String.join("; ", problems)));
                 }

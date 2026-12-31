@@ -14,6 +14,7 @@ import java.net.URI;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 import java.util.Locale;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -39,7 +40,7 @@ public final class Talk {
     static void say(String text) {
         Multa m = Multa.cur;
         m.lastSaid = text;
-        String t = text.replaceAll("[*`#]{1,3}", "")
+        String t = Bond.discreet(m, text).replaceAll("[*`#]{1,3}", "")
                 .replace('_', ' ')
                 .replaceAll("\\s*\\n\\s*", " ")
                 .trim();
@@ -128,7 +129,17 @@ public final class Talk {
     }
 
     private static boolean may(ServerPlayer p, Multa m) {
-        return m.is.player.equals(p.getUUID()) || Settings.now.share || admin(p);
+        return m.is.player.equals(p.getUUID()) || Settings.now.share || Bond.free(m) && (m.is.serving.equals(p.getGameProfile().name()) || admin(p));
+    }
+
+    static boolean admin(String name) {
+        ServerPlayer p = name.isEmpty() ? null : Companion.server.getPlayerList().getPlayerByName(name);
+        return p != null && admin(p);
+    }
+
+    /** Stopping and sending away; an admin may do that with every multa. */
+    private static boolean manages(ServerPlayer p, Multa m) {
+        return may(p, m) || admin(p);
     }
 
     /** The multa somebody means without saying a number: their own; or the only one here, if they may use it. */
@@ -141,36 +152,107 @@ public final class Talk {
     }
 
     private static void chat(ServerPlayer p, String text) {
+        List<Integer> numbers = new ArrayList<>();
         Matcher name = NAME.matcher(text);
-        boolean called = name.find();
+        boolean called = false;
+        while (name.find()) {
+            called = true;
+            if (name.group(1) != null) {
+                numbers.add(Integer.parseInt(name.group(1)));
+            }
+        }
         String rest = name.replaceAll("")
                 .toLowerCase(Locale.ROOT)
                 .replaceAll("[^\\p{L} ]", "")
                 .trim();
-        Multa own = Multa.of(p.getUUID());
-        if (own != null
-                && own.homeOpen
-                && own.body != null
-                && rest.matches("(yes|yep|yeah|y|ja|oui|si|sí|sim|да|no|nope|n|nein|non|não|нет)( .{0,24})?")) {
-            answerHome(own, !rest.matches("(n|nein|non|não|нет).*"));
+        Multa open = Multa.owned(p.getUUID()).stream().filter(m -> m.homeOpen && m.body != null && (numbers.isEmpty() || numbers.contains(m.is.number))).findFirst().orElse(null);
+        if (open != null && rest.matches("(yes|yep|yeah|y|ja|oui|si|sí|sim|да|no|nope|n|nein|non|não|нет)( .{0,24})?")) {
+            answerHome(open, !rest.matches("(n|nein|non|não|нет).*"));
             return;
         }
-        Multa m;
-        if (!called) {
-            m = Multa.here().stream()
-                    .filter(x -> x.askedAt > 0
-                            && System.currentTimeMillis() - x.askedAt < 60_000
-                            && (x.partner.equals("*") && may(p, x)
-                                    || x.partner.equals(p.getGameProfile().name())))
-                    .max(Comparator.comparingLong(x -> x.askedAt))
-                    .orElse(null);
-            if (m == null) {
-                return;
-            }
-        } else {
-            m = name.reset().find() && name.group(1) != null ? Multa.number(Integer.parseInt(name.group(1))) : mine(p);
+        if (called) {
+            speak(p, numbers, text);
+            return;
         }
-        hear(p, m, text);
+        Multa.here().stream()
+                .filter(x -> x.askedAt > 0
+                        && System.currentTimeMillis() - x.askedAt < 60_000
+                        && (x.partner.equals("*") && may(p, x)
+                                || x.partner.equals(p.getGameProfile().name())))
+                .max(Comparator.comparingLong(x -> x.askedAt))
+                .ifPresent(m -> speak(p, List.of(m.is.number), text));
+    }
+
+    private static final Pattern STOP = Pattern.compile("\\W*(hey |hi )?\\W*(please )?(stop|halt|stopp|arrête)( (it|that|this|now|everything|please|all))*\\W*");
+    /** What every one of them does for itself when all are meant. */
+    private static final Pattern EACH = Pattern.compile("\\W*(hey |hi )?\\W*(please )?(come( here| back| to me| with me)*|follow me|wait here|stay here|go home|go to sleep|sleep|eat)( now| please| all)*\\W*");
+
+    /**
+     * Without a number all multas are meant, with numbers only those. For their own player it is an order, for all others a wish.
+     */
+    private static void speak(ServerPlayer p, List<Integer> numbers, String text) {
+        List<Multa> meant = numbers.isEmpty() ? Multa.here() : Multa.here().stream().filter(m -> numbers.contains(m.is.number)).toList();
+        if (meant.isEmpty()) {
+            hear(p, numbers.isEmpty() ? Multa.of(p.getUUID()) : Multa.number(numbers.getFirst()), text);
+            return;
+        }
+        for (int n : numbers) {
+            if (meant.stream().noneMatch(m -> m.is.number == n)) {
+                tell(p, "multa-" + n + " is not in the world.");
+            }
+        }
+        // a villager listens to everybody who calls it by its name; to a word for all only the nearest one, if they have none of their own
+        boolean none = meant.stream().noneMatch(m -> !Bond.free(m) && may(p, m));
+        Multa neighbour = !numbers.isEmpty() || !none ? null : meant.stream().filter(m -> Bond.free(m) && m.body.level() == p.level() && m.body.distanceTo(p) < 64).min(Comparator.comparingDouble(m -> m.body.distanceTo(p))).orElse(null);
+        List<Multa> own = meant.stream().filter(m -> Bond.free(m) ? !numbers.isEmpty() || m == neighbour : may(p, m)).toList(), others = meant.stream().filter(m -> !own.contains(m)).toList();
+        String plain = NAME.matcher(text).replaceAll("").toLowerCase(Locale.ROOT);
+        boolean stop = STOP.matcher(plain).matches();
+        if (own.size() == 1 || stop || EACH.matcher(plain).matches() || own.stream().anyMatch(m -> m.brain.cannot() != null)) {
+            own.forEach(m -> hear(p, m, text));
+        } else if (!own.isEmpty()) {
+            crowd(p, own, text);
+        }
+        if (stop) {
+            others.stream().filter(m -> !numbers.isEmpty()).forEach(m -> {
+                if (manages(p, m)) {
+                    hear(p, m, text);
+                } else {
+                    tell(p, m.name() + " only stops for " + m.is.playerName + ".");
+                }
+            });
+        } else if (!others.isEmpty()) {
+            others.stream().filter(m -> !numbers.isEmpty() && Keys.hasOwn(m.is.player)).forEach(m -> tell(p, m.name() + " thinks with the private key of " + m.is.playerName + ", so only " + m.is.playerName + " can talk to it."));
+            Social.asked(p, others.stream().filter(m -> !Keys.hasOwn(m.is.player)).toList(), text);
+        }
+    }
+
+    /** One of them speaks for all and shares the work out; else each would do all of it. The one with the least to do takes that on. */
+    private static void crowd(ServerPlayer p, List<Multa> own, String text) {
+        Multa lead = own.stream().min(Comparator.comparingInt((Multa m) -> (m.brain.busy() ? 4 : 0) + (m.brain.living() ? 1 : m.brain.postName.isEmpty() ? 0 : 2)).thenComparingInt(m -> m.is.number)).orElseThrow();
+        String all = String.join("; ", own.stream().filter(m -> m != lead).map(m -> m.name() + " (" + Tools.cut(m.brain.doing(), 100) + ", at " + Things.at(m.body.blockPosition()) + ")").toList());
+        hear(p, lead, text + "\n(This was said to all of you, and you speak for the group. The others: " + all
+                + ". If it is work, decide who does what and hand out their parts with share_work in your first answer, then do your own part; for one building draw it first, then share it. Do not take away a standing order from anybody unless the player wants that. If it is only talk or a question, answer for all of you.)");
+    }
+
+    /** The parts that the one who speaks for the group hands out; the order stays the order of the player. */
+    static String share(JsonObject a) {
+        Multa me = Multa.cur;
+        List<String> given = new ArrayList<>(), not = new ArrayList<>();
+        for (String t : Life.strings(a, "tasks")) {
+            Matcher n = Pattern.compile("(?is)^\\W*multa-?(\\d{1,6})\\W+(.+)$").matcher(t.trim());
+            Multa m = n.matches() ? Multa.number(Integer.parseInt(n.group(1))) : null;
+            if (m == null || m == me || m.body == null || !m.is.player.equals(me.is.player)) {
+                not.add(Tools.cut(t, 60) + (n.matches() ? m == me ? " (that is you: do it yourself)" : m == null || m.body == null ? " (not here)" : " (belongs to somebody else: ask in the chat)" : " (begin with multa-x:)"));
+                continue;
+            }
+            m.partner = me.partner;
+            String part = Tools.cut(n.group(2), 500);
+            m.with(() -> m.brain.hear(me.brain.wish.isEmpty() ? me.is.playerName + ": (to all of you)" : me.brain.wish.replaceAll("(?s)\n\\(This was said to all.*", ""),
+                    "(" + me.name() + " shares the work out. Your part, and only that: " + part + ")", ""));
+            m.brain.lead = me;
+            given.add(m.name());
+        }
+        return (given.isEmpty() ? Job.FAILED + "nothing was handed out" : "ok: " + String.join(", ", given) + " will do it") + (not.isEmpty() ? "" : "; not: " + String.join("; ", not)) + (given.isEmpty() ? "" : ". Now do your own part");
     }
 
     private static void hear(ServerPlayer p, Multa m, String text) {
@@ -182,17 +264,19 @@ public final class Talk {
                             : m.name() + " is not in the world.");
             return;
         }
-        if (!may(p, m)) {
+        if (!manages(p, m) && !Bond.free(m)) {
             tell(p, m.name() + " only listens to " + m.is.playerName + ". Get your own with /multa spawn");
             return;
         }
         m.with(() -> {
             m.partner = p.getGameProfile().name();
             m.askedAt = 0;
-            if (NAME.matcher(text)
-                    .replaceAll("")
-                    .toLowerCase(Locale.ROOT)
-                    .matches("\\W*(hey |hi )?\\W*(please )?(stop|halt|stopp|arrête)( (it|that|this|now|everything|please|all))*\\W*")) {
+            Bond.heard(m, p, text);
+            if (STOP.matcher(NAME.matcher(text).replaceAll("").toLowerCase(Locale.ROOT)).matches()) {
+                if (Bond.free(m) && !may(p, m)) {
+                    tell(p, m.name() + (m.is.serving.isEmpty() ? " is a villager and lives its own life." : " is busy for " + m.is.serving + "."));
+                    return;
+                }
                 m.brain.stop();
                 say("Stopped.");
                 return;
@@ -206,9 +290,38 @@ public final class Talk {
                         m.name() + " thinks with the private key of " + m.is.playerName + ", so only " + m.is.playerName
                                 + " can give it tasks.");
             } else {
-                m.brain.hear(m.partner, text);
+                m.is.serving = Bond.free(m) ? m.partner : "";
+                m.brain.hear(m.partner, text, Marks.heard(p));
             }
         });
+    }
+
+    private static void ties(CommandContext<CommandSourceStack> c) {
+        Multa m = Multa.cur;
+        tell(c, m.name() + " is " + (Bond.free(m) ? "a villager." : "the companion of " + m.is.playerName + "."));
+        m.is.ties.values().forEach(t -> tell(c, Bond.history(m, t.name).replace("you like them", "it likes them").replace("hit you", "hit it").replace("your boss", "its boss")));
+    }
+
+    private static void lives(CommandContext<CommandSourceStack> c, String place, String wish) {
+        com.google.gson.JsonObject a = new com.google.gson.JsonObject();
+        a.addProperty("place", place);
+        a.addProperty("wish", wish);
+        if (c.getSource().getPlayer() != null) {
+            Multa.cur.partner = c.getSource().getPlayer().getGameProfile().name();
+        }
+        String r = Life.live(a).tick();
+        tell(c, Job.ok(r) ? "It lives its own life at " + place + " now, also when you are gone. It may cut trees and dig there, but leaves everything built, and all chests but its own, alone. Call it back with /multa come, /multa live stop or in the chat; /multa diary tells what it did."
+                : r.replaceFirst("^failed: ", ""));
+    }
+
+    private static String marked(CommandContext<CommandSourceStack> c, boolean looked) {
+        ServerPlayer p = c.getSource().getPlayer();
+        if (p == null) {
+            return "Only a player can stand somewhere.";
+        }
+        Marks.Stand s = Marks.stand(p);
+        return looked && s.looks() == null ? "You are not looking at a block."
+                : Marks.set(StringArgumentType.getString(c, "name"), looked ? s.looks() : s.feet(), s.dimension(), p.getGameProfile().name(), !looked).replaceFirst("^(ok|failed): ", "");
     }
 
     // ---- places
@@ -221,10 +334,12 @@ public final class Talk {
         if (n.equals("home")) {
             return "ok: " + Multa.cur.home(Acts.level(), p);
         }
-        if (Settings.world.places.containsKey(n)) {
-            return Job.FAILED + n + " exists already; only an admin can move it, with /multa place";
+        if (Settings.world.places().containsKey(n)) {
+            return Job.FAILED + n + " exists already; forget it first with forget_place";
         }
-        put(n, Guard.dimension(Acts.level()), p, radius);
+        put(Settings.key(n), Guard.dimension(Acts.level()), p, radius);
+        Settings.world.places.get(Settings.key(n)).owner = Multa.cur.is.number;
+        Settings.save();
         return "ok: " + n + " is at " + Things.at(p) + "; nothing within " + radius
                 + " blocks of it will be broken unless a player asks for it";
     }
@@ -242,13 +357,20 @@ public final class Talk {
 
     // ---- the commands
 
+    private static final boolean TEST = Integer.getInteger("multa.people", 0) > 0;
+
     static void tell(ServerPlayer p, String text) {
+        if (TEST) {
+            Companion.LOG.info("[tell {}] {}", p.getGameProfile().name(), text);
+        }
         p.sendSystemMessage(Component.literal(text).withStyle(ChatFormatting.GRAY));
     }
 
     private static void tell(CommandContext<CommandSourceStack> c, String... lines) {
         for (String l : lines) {
-            if (!l.isEmpty()) {
+            if (!l.isEmpty() && TEST && c.getSource().getPlayer() != null) {
+                tell(c.getSource().getPlayer(), l);
+            } else if (!l.isEmpty()) {
                 c.getSource().sendSystemMessage(Component.literal(l).withStyle(ChatFormatting.GRAY));
             }
         }
@@ -294,6 +416,10 @@ public final class Talk {
 
     /** Runs something for the multa that is meant: with a number that one, otherwise the own one. */
     private static Quiet own(boolean present, boolean changes, What what) {
+        return own(present, changes, false, what);
+    }
+
+    private static Quiet own(boolean present, boolean changes, boolean admins, What what) {
         return c -> {
             ServerPlayer p = c.getSource().getPlayer();
             boolean numbered =
@@ -307,8 +433,8 @@ public final class Talk {
                                 : "Your multa is not in the world. Bring it with /multa spawn");
                 return 0;
             }
-            if (changes && !(p == null ? admin(c.getSource()) : may(p, m))) {
-                tell(c, m.name() + " belongs to " + m.is.playerName + ".");
+            if (changes && !(p == null ? admin(c.getSource()) : may(p, m) || admins && admin(p))) {
+                tell(c, m.name() + (Bond.free(m) ? " is a villager: ask it in the chat." : " goes with " + m.is.playerName + "."));
                 return 0;
             }
             m.with(() -> what.run(c));
@@ -320,6 +446,13 @@ public final class Talk {
         return Commands.argument("number", Game.whole(1));
     }
 
+    /** Where it is exactly only its boss and admins get to read; everybody else the direction. */
+    private static String seen(CommandContext<CommandSourceStack> c, Multa m, String text) {
+        ServerPlayer p = c.getSource().getPlayer();
+        return p == null || may(p, m) || admin(p) || m.body == null ? text
+                : text.replaceAll("at -?\\d+ -?\\d+ -?\\d+", p.level() != m.body.level() ? "in another dimension" : "to the " + Bond.way(p.blockPosition(), m.body.blockPosition()));
+    }
+
     private static final What STATUS = c -> {
         Multa m = Multa.cur;
         if (m.body == null) {
@@ -328,7 +461,7 @@ public final class Talk {
         }
         tell(
                 c,
-                m.name() + " of " + m.is.playerName + " is " + Tools.status(),
+                m.name() + " " + (Bond.free(m) ? "(a villager)" : Bond.whose(m)) + " is " + seen(c, m, Tools.status()),
                 "Doing: " + m.brain.doing(),
                 "Bag: " + Things.list(Things.count(m.body.getInventory().getNonEquipmentItems())),
                 "Level " + Settings.now.level + ", model "
@@ -352,6 +485,7 @@ public final class Talk {
         HELP.clear();
         LiteralArgumentBuilder<CommandSourceStack> root = Commands.literal("multa");
         if (Integer.getInteger("multa.people", 0) > 0) { // only for tests: chat of players without a client
+            root.then(Commands.literal("test-board").executes(open(c -> person(c, p -> Board.lines(p).forEach(l -> tell(c, "|" + l))))));
             root.then(Commands.literal("test-chat")
                     .then(Commands.argument("text", Game.text())
                             .executes(open(c -> {
@@ -375,7 +509,11 @@ public final class Talk {
     }
 
     static void spawn(ServerPlayer p) {
-        String no = Multa.spawn(p);
+        spawn(p, false);
+    }
+
+    private static void spawn(ServerPlayer p, boolean another) {
+        String no = Multa.spawn(p, another);
         if (no != null) {
             tell(p, no);
         } else if (Keys.missing(p.getUUID())) {
@@ -405,55 +543,85 @@ public final class Talk {
         return 1;
     }
 
+    private static void spawns(CommandContext<CommandSourceStack> c, boolean another) {
+        ServerPlayer p = c.getSource().getPlayer();
+        if (p == null || Body.ours(p)) {
+            tell(c, "Only a player can have a multa.");
+        } else if (!Settings.now.command && !admin(p)) {
+            tell(
+                    c,
+                    "Here a multa is called with a multa bell: craft it from 5 gold ingots, a stick and an iron nugget, then right-click.");
+        } else {
+            spawn(p, another);
+        }
+    }
+
     private static void everybody(LiteralArgumentBuilder<CommandSourceStack> root) {
         root.then(command("help", "", "this list", false).executes(Talk::help));
         root.then(command("guide", "", "the first steps", false).executes(open(c -> tell(c, GUIDE))));
-        root.then(command("spawn", "", "bring your multa into the world, where it left and with all it had", false)
-                .executes(open(c -> {
-                    ServerPlayer p = c.getSource().getPlayer();
-                    if (p == null || Body.ours(p)) {
-                        tell(c, "Only a player can have a multa.");
-                        return;
+        root.then(command("spawn", "[new]", "bring your multa into the world, where it left and with all it had; new: another one, if you may have more", false)
+                .executes(open(c -> spawns(c, false)))
+                .then(Commands.literal("new").executes(open(c -> spawns(c, true)))));
+        root.then(command("use", "<number>", "with several multas of your own: which one the commands without a number are for", false)
+                .then(number().executes(open(c -> person(c, p -> {
+                    int n = IntegerArgumentType.getInteger(c, "number");
+                    Multa m = Multa.number(n);
+                    if (m == null || !m.is.player.equals(p.getUUID())) {
+                        tell(c, "You have no multa-" + n + ".");
+                    } else {
+                        Multa.MEANT.put(p.getUUID(), n);
+                        tell(c, "Commands without a number are for multa-" + n + " now.");
                     }
-                    if (!Settings.now.command && !admin(p)) {
-                        tell(
-                                c,
-                                "Here a multa is called with a multa bell: craft it from 5 gold ingots, a stick and an iron nugget, then right-click.");
-                        return;
-                    }
-                    spawn(p);
-                })));
+                })))));
         What leave = c -> {
             String n = Multa.cur.name();
             Multa.cur.dismiss();
             tell(c, n + " has left; it keeps its things.");
         };
         root.then(command("despawn", "[number]", "send your multa away; it keeps its things and its place", false)
-                .executes(own(true, true, leave))
-                .then(number().executes(own(true, true, leave))));
+                .executes(own(true, true, true, leave))
+                .then(number().executes(own(true, true, true, leave))));
+        What release = c -> {
+            Multa m = Multa.cur;
+            if (Bond.free(m)) {
+                tell(c, m.name() + " is a villager already.");
+            } else {
+                String name = m.is.playerName;
+                Bond.release(m, name + " let me go");
+                tell(c, m.name() + " is a villager now, with a life of its own. Ask it to follow you, and it is a companion again.");
+            }
+        };
+        root.then(command("release", "[number]", "let your companion go: it becomes a villager with a life of its own", false)
+                .executes(own(true, true, true, release))
+                .then(number().executes(own(true, true, true, release))));
+        root.then(command("ties", "[number]", "with whom it goes, and how it gets along with everybody", false)
+                .executes(own(false, false, Talk::ties))
+                .then(number().executes(own(false, false, Talk::ties))));
         root.then(command("list", "", "all multas and whose they are", false).executes(open(c -> {
             if (Multa.ALL.isEmpty()) {
                 tell(c, "There are none yet. /multa spawn");
             }
             Multa.ALL.forEach(m -> tell(
                     c,
-                    m.name() + " of " + m.is.playerName + ": "
+                    m.name() + " " + Bond.whose(m) + ": "
                             + (m.body == null
                                     ? "not here"
-                                    : "at " + Things.at(m.body.blockPosition()) + ", doing " + m.brain.doing())));
+                                    : seen(c, m, "at " + Things.at(m.body.blockPosition()) + ", doing " + m.brain.doing()))));
         })));
         root.then(command("ask", "<text>", "talk to it without the others reading your question", false)
                 .then(Commands.argument("text", Game.text())
                         .executes(open(c -> {
                             String text = StringArgumentType.getString(c, "text");
                             if (c.getSource().getPlayer() != null) {
+                                List<Integer> to = new ArrayList<>();
                                 Matcher n = NAME.matcher(text);
-                                hear(
-                                        c.getSource().getPlayer(),
-                                        n.find() && n.group(1) != null
-                                                ? Multa.number(Integer.parseInt(n.group(1)))
-                                                : mine(c.getSource().getPlayer()),
-                                        text);
+                                while (n.find()) {
+                                    if (n.group(1) != null) {
+                                        to.add(Integer.parseInt(n.group(1)));
+                                    }
+                                }
+                                Multa own = Multa.of(c.getSource().getPlayer().getUUID());
+                                speak(c.getSource().getPlayer(), to.isEmpty() && own != null ? List.of(own.is.number) : to, text);
                             }
                         }))));
         What stop = c -> {
@@ -461,8 +629,8 @@ public final class Talk {
             tell(c, "Stopped.");
         };
         root.then(command("stop", "[number]", "stop everything it is doing", false)
-                .executes(own(true, true, stop))
-                .then(number().executes(own(true, true, stop))));
+                .executes(own(true, true, true, stop))
+                .then(number().executes(own(true, true, true, stop))));
         root.then(command("status", "[number]", "where it is, what it does, what it carries", false)
                 .executes(own(false, false, STATUS))
                 .then(number().executes(own(false, false, STATUS))));
@@ -585,10 +753,11 @@ public final class Talk {
                         Tools.forLevel(Settings.now.level).forEach(t -> tell(c, t.name() + " - " + t.about())))));
         root.then(command("places", "", "the named places and how far around them blocks are protected", false)
                 .executes(open(c -> {
-                    if (Settings.world.places.isEmpty()) {
+                    Map<String, Settings.Place> known = placesFor(c);
+                    if (known.isEmpty()) {
                         tell(c, "No places yet.");
                     }
-                    Settings.world.places.forEach((n, p) -> tell(
+                    known.forEach((n, p) -> tell(
                             c,
                             n + ": " + p.x + " " + p.y + " " + p.z + " in " + p.dimension.replace("minecraft:", "")
                                     + ", " + p.radius + " blocks protected"));
@@ -596,6 +765,23 @@ public final class Talk {
         root.then(command("rules", "", "the rules and their present values", false)
                 .executes(open(
                         c -> Settings.RULES.forEach(r -> tell(c, r.name() + " = " + r.value() + " - " + r.about())))));
+    }
+
+    /** Admins see all places, because they look after the protection; others the common ones and those of their own multa. */
+    private static Map<String, Settings.Place> placesFor(CommandContext<CommandSourceStack> c) {
+        ServerPlayer p = c.getSource().getPlayer();
+        if (p == null || admin(c.getSource())) {
+            return Settings.world.places;
+        }
+        Map<String, Settings.Place>[] out = new Map[] {Map.of()};
+        Multa m = Multa.of(p.getUUID());
+        if (m == null) {
+            Map<String, Settings.Place> common = new java.util.TreeMap<>(Settings.world.places);
+            common.values().removeIf(x -> x.owner != 0);
+            return common;
+        }
+        m.with(() -> out[0] = Settings.world.places());
+        return out[0];
     }
 
     private static void person(CommandContext<CommandSourceStack> c, Consumer<ServerPlayer> what) {
@@ -613,6 +799,21 @@ public final class Talk {
     }
 
     private static void forAdmins(LiteralArgumentBuilder<CommandSourceStack> root) {
+        root.then(command("villager", "[new]", "put a villager here: a multa without a boss, with a life of its own; new: another one, even if one is away", true)
+                .executes(admins(c -> person(c, p -> tell(c, java.util.Objects.requireNonNullElse(Multa.villager(p, false), "It is here and begins its own life.")))))
+                .then(Commands.literal("new").executes(admins(c -> person(c, p -> tell(c, java.util.Objects.requireNonNullElse(Multa.villager(p, true), "It is here and begins its own life.")))))));
+        root.then(command("boss", "<number> <player>", "say with whom a multa goes", true)
+                .then(number().then(Commands.argument("player", Game.word())
+                        .suggests(Game.offer(() -> Companion.server.getPlayerList().getPlayers().stream().filter(p -> !Body.ours(p)).map(p -> p.getGameProfile().name())))
+                        .executes(admins(c -> own(true, true, true, x -> {
+                            ServerPlayer p = Companion.server.getPlayerList().getPlayerByName(StringArgumentType.getString(x, "player"));
+                            if (p == null || Body.ours(p)) {
+                                tell(x, "There is no such player in the game.");
+                            } else {
+                                Bond.join(Multa.cur, p);
+                                tell(x, Multa.cur.name() + " goes with " + p.getGameProfile().name() + " now.");
+                            }
+                        }).run(c))))));
         root.then(command("set", "<rule> <value>", "change a rule at once; /multa rules lists them", true)
                 .then(Commands.argument("rule", Game.word())
                         .suggests(Game.offer(() -> Settings.RULES.stream().map(Settings.Rule::name)))
@@ -628,6 +829,18 @@ public final class Talk {
                                             : r.change(StringArgumentType.getString(c, "value"));
                                     tell(c, no != null ? no : r.name() + " is now " + r.value() + ".");
                                 })))));
+        root.then(command("live", "<place> | stop", "let it live its own life at a named place or here until you call it back; it dreams, gathers, builds and keeps a diary", false)
+                .executes(own(true, true, c -> lives(c, "here", "")))
+                .then(Commands.literal("stop").executes(own(true, true, c -> tell(c, Life.end().replaceFirst("^(ok|failed): ", "")))))
+                .then(places().executes(own(true, true, c -> lives(c, StringArgumentType.getString(c, "name"), "")))
+                        .then(Commands.argument("wish", Game.text()).executes(own(true, true, c -> lives(c, StringArgumentType.getString(c, "name"), StringArgumentType.getString(c, "wish")))))));
+        root.then(command("diary", "[entries]", "what it did and thought in its own life", false)
+                .executes(own(false, false, c -> tell(c, Life.diary("", 8).replaceFirst("^(ok|failed): ", "").split("\n"))))
+                .then(Commands.argument("entries", Game.whole(1, 100)).executes(own(false, false, c -> tell(c, Life.diary("", IntegerArgumentType.getInteger(c, "entries")).replaceFirst("^(ok|failed): ", "").split("\n"))))));
+        root.then(command("mark", "<name> [look]", "keep the spot where you stand, or the block you look at, for example as corner1 and corner2", false)
+                .then(Commands.argument("name", Game.word())
+                        .executes(own(true, true, c -> marked(c, false)))
+                        .then(Commands.literal("look").executes(own(true, true, c -> marked(c, true))))));
         root.then(command(
                         "place",
                         "add <name> [radius] | radius <name> <blocks> | remove <name>",
@@ -676,6 +889,21 @@ public final class Talk {
                                                     + " a day and $" + Settings.now.dollarsPerMonth
                                                     + " a month, all multas together.");
                                 })))));
+        root.then(command("credit", "", "what is spent and left this month, and how long it lasts", true)
+                .executes(admins(c -> {
+                    tell(c, Usage.outlook().toArray(String[]::new));
+                    Brain.credit(Keys.shared(), t -> tell(c, t));
+                })));
+        root.then(command("allow", "<player> <number>", "how many multas a player may have; without this one, admins as many as fit", true)
+                .then(Commands.argument("player", Game.word())
+                        .suggests(Game.offer(() -> Companion.server.getPlayerList().getPlayers().stream().filter(p -> !Body.ours(p)).map(p -> p.getGameProfile().name())))
+                        .then(Commands.argument("count", Game.whole(0, 50)).executes(admins(c -> {
+                            String n = StringArgumentType.getString(c, "player");
+                            int most = IntegerArgumentType.getInteger(c, "count");
+                            Settings.now.allow.put(n.toLowerCase(Locale.ROOT), most);
+                            Settings.save();
+                            tell(c, n + " may have " + most + (most == 1 ? " multa." : " multas.") + (most > Settings.now.together ? " But only " + Settings.now.together + " may be in the world together; see /multa set together." : ""));
+                        })))));
         root.then(command("model", "<name>", "which model they use, as written on openrouter.ai", true)
                 .then(Commands.argument("name", Game.text())
                         .executes(admins(c -> {

@@ -10,6 +10,7 @@ import java.util.HashSet;
 import java.util.ArrayDeque;
 import com.google.gson.JsonParser;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -53,7 +54,7 @@ final class Tools {
         ALL.put(name, new Tool(name, levels, about, args, run));
     }
 
-    private static Job order(String name, String tool, JsonObject args, Supplier<Job> what) {
+    static Job order(String name, String tool, JsonObject args, Supplier<Job> what) {
         Multa.cur.brain.order(name, tool, args, what);
         Multa.cur.brain.save();
         return now(
@@ -62,6 +63,85 @@ final class Tools {
     }
 
     private static final String REPEATS = "farm|mine|attack|fish|breed|plant|pick_up|sort_chests|trade|smelt|craft";
+    /** What can be a step of a list as well, besides those. */
+    private static final String STEPS = REPEATS + "|take|put|get|go_to|light_up|sleep|equip";
+
+    /** One step of an endless list: "craft {\"item\": \"paper\"}", "craft item=paper count=0", or an object. */
+    /** What an argument list lacks, or null. */
+    static String missing(String tool, JsonObject args) {
+        Tool t = ALL.get(tool);
+        for (String need : t == null ? new String[0] : t.args()) {
+            String[] p = need.split(" ", 3);
+            if (p[1].endsWith("!") && !args.has(p[0])) {
+                return tool + " needs \"" + p[0] + "\"";
+            }
+        }
+        return null;
+    }
+
+    static Works.Step step(JsonElement e) {
+        JsonObject with = new JsonObject();
+        String t;
+        if (e.isJsonObject()) {
+            JsonObject o = e.getAsJsonObject();
+            t = text(o, "tool", text(o, "name", ""));
+            JsonElement in = o.get("args");
+            if (in == null) {
+                o.entrySet().stream().filter(x -> !x.getKey().equals("tool")).forEach(x -> with.add(x.getKey(), x.getValue()));
+            } else {
+                (in.isJsonObject() ? in.getAsJsonObject() : JsonParser.parseString(in.getAsString()).getAsJsonObject()).entrySet().forEach(x -> with.add(x.getKey(), x.getValue()));
+            }
+        } else {
+            String s = e.getAsString().trim();
+            if (s.startsWith("{")) {
+                return step(JsonParser.parseString(s));
+            }
+            t = s.split("[\\s({:]", 2)[0];
+            String rest = s.substring(t.length()).trim();
+            if (rest.contains("{")) {
+                JsonParser.parseString(rest.substring(rest.indexOf('{'), rest.lastIndexOf('}') + 1)).getAsJsonObject().entrySet().forEach(x -> with.add(x.getKey(), x.getValue()));
+            } else {
+                var m = java.util.regex.Pattern.compile("(\\w+)\\s*=\\s*(\"[^\"]*\"|.*?)(?=[,;]?\\s+\\w+\\s*=|$)").matcher(rest);
+                while (m.find()) {
+                    with.addProperty(m.group(1), m.group(2).replace("\"", "").trim());
+                }
+                if (with.isEmpty() && !rest.isEmpty()) {
+                    throw new IllegalArgumentException(rest);
+                }
+            }
+        }
+        String every = text(with, "every", "").toLowerCase(java.util.Locale.ROOT).trim(), when = text(with, "when", "").toLowerCase(java.util.Locale.ROOT).trim();
+        with.remove("every");
+        with.remove("when");
+        int n = 0;
+        if (!every.isEmpty() && !every.matches("(1 )?round|time|always")) {
+            var m = java.util.regex.Pattern.compile("(?:once (?:a|per) )?(\\d*) ?(day|round|night|morning)s?|(daily)").matcher(every);
+            if (!m.matches()) {
+                throw new IllegalArgumentException(every);
+            }
+            n = m.group(3) != null || m.group(1).isEmpty() ? 1 : Integer.parseInt(m.group(1));
+            n = "round".equals(m.group(2)) ? -Math.max(1, n) : Math.max(1, n);
+            when = "night".equals(m.group(2)) ? "night" : "morning".equals(m.group(2)) ? "day" : when;
+        }
+        if (!when.matches("|day|night")) {
+            throw new IllegalArgumentException(when);
+        }
+        return new Works.Step(t, with, n, when);
+    }
+
+    private static String named(Works.Step s) {
+        return plain(s) + (s.every() == 1 ? " once a day" : s.every() > 1 ? " every " + s.every() + " days" : s.every() < 0 ? " every " + -s.every() + " rounds" : "")
+                + (s.when().isEmpty() ? "" : " by " + s.when());
+    }
+
+    private static String plain(Works.Step s) {
+        for (String k : List.of("crop", "name", "creature", "animal", "item", "to")) {
+            if (s.args().has(k)) {
+                return s.tool() + " " + text(s.args(), k, "");
+            }
+        }
+        return s.tool();
+    }
 
     /** The blocks around it as letters: two floors from above and one cut from the side. Closed caves are not shown. */
     static String map() {
@@ -194,23 +274,55 @@ final class Tools {
         };
     }
 
+    /** Several kinds were asked for in one call: names those of which nothing came, or it would be believed that all are there. */
+    private static Job each(String wish, Job job) {
+        String[] kinds = wish.split("[,;]");
+        if (kinds.length < 2) {
+            return job;
+        }
+        int[] before = java.util.Arrays.stream(kinds).mapToInt(k -> Acts.have(Things.items(k))).toArray();
+        return new Job.Script() {
+            private boolean went;
+
+            @Override
+            Job next() {
+                if (!went) {
+                    went = true;
+                    return job;
+                }
+                List<String> none = new ArrayList<>();
+                for (int i = 0; i < kinds.length; i++) {
+                    if (!kinds[i].isBlank() && Acts.have(Things.items(kinds[i])) <= before[i]) {
+                        none.add(kinds[i].trim());
+                    }
+                }
+                return done(last + (none.isEmpty() || !Job.ok(last) ? "" : "; but nothing of: " + String.join(", ", none)));
+            }
+
+            @Override
+            public String progress() {
+                return job.progress();
+            }
+        };
+    }
+
     static Job now(String result) {
         return () -> result;
     }
 
-    private static String text(JsonObject a, String key, String other) {
+    static String text(JsonObject a, String key, String other) {
         JsonElement e = a.get(key);
         return e == null || e.isJsonNull()
                 ? other
                 : e.isJsonPrimitive() ? e.getAsString().trim() : e.toString();
     }
 
-    private static int number(JsonObject a, String key, int other, int least, int most) {
+    static int number(JsonObject a, String key, int other, int least, int most) {
         String t = text(a, key, "");
         return t.isEmpty() ? other : Math.clamp(Math.round(Double.parseDouble(t)), least, most);
     }
 
-    private static BlockPos pos(JsonObject a) {
+    static BlockPos pos(JsonObject a) {
         return a.has("x") && a.has("y") && a.has("z")
                 ? new BlockPos(
                         number(a, "x", 0, -30000000, 30000000),
@@ -219,8 +331,8 @@ final class Tools {
                 : Things.pos(text(a, "position", ""));
     }
 
-    private static String item(JsonObject a) {
-        return Things.clean(text(a, "item", ""));
+    static String item(JsonObject a) {
+        return Things.full(text(a, "item", ""));
     }
 
     private static final String ASKED =
@@ -333,10 +445,16 @@ final class Tools {
                 "125",
                 "Move items from one slot to another in the open window, for example of an anvil, grindstone, stonecutter, smithing or enchanting table that you opened with use_block.",
                 a -> now(moveItem(
-                        number(a, "from", -1, -1, 200), number(a, "to", -1, -1, 200), number(a, "count", 64, 1, 64))),
+                        number(a, "from", -1, -1, 1000), number(a, "to", -1, -1, 1000), number(a, "count", 64, 1, 64))),
                 "from int! slot number",
                 "to int! slot number",
                 "count int how many, else all");
+        tool(
+                "quick_move",
+                "125",
+                "Shift-click a slot of the open window: the whole stack goes to the other side, where it fits. The easiest way to fill a machine from your bag and to empty its output.",
+                a -> now(quickMove(number(a, "slot", -1, -1, 1000))),
+                "slot int! slot number");
         tool("close_window", "125", "Close the open window.", a -> {
             Acts.me().closeContainer();
             return now("ok");
@@ -514,21 +632,21 @@ final class Tools {
         tool(
                 "go_to",
                 "12",
-                "Walk to a named place such as home, to a player, or to a position. Opens doors and finds the way.",
+                "Walk to a named place such as home, to a player, to a position, to anything in your place_memory, or to a villager by its job or offer, for example mending. Opens doors and finds the shortest way.",
                 a -> goTo(text(a, "to", "")),
                 "to string! a place, a player, or \"x y z\"");
         tool(
                 "explore",
                 "12",
-                "Walk into land you have not seen.",
-                a -> Works.explore(
+                "Walk into land you have not seen and tell what you came by: landscapes, villages, creatures, ores, chests. Without a direction it goes where you have been least.",
+                a -> Works.scout(
                         Direction.byName(text(a, "direction", "").toLowerCase()), number(a, "blocks", 80, 10, 300)),
                 "direction string north, east, south or west",
                 "blocks int how far");
         tool(
                 "follow",
                 "12",
-                "Stay with a player.",
+                "Stay with a player. If you are a villager, this makes them your boss and you their companion.",
                 a -> {
                     String who = text(a, "player", "");
                     int s = number(a, "seconds", 0, 0, 1800);
@@ -536,10 +654,33 @@ final class Tools {
                         return Works.follow(who, Math.max(s, 5));
                     }
                     a.addProperty("person", true); // also when they are not back yet after a restart
+                    if (Works.player(who) == null || !Body.ours(Works.player(who))) {
+                        Bond.follows(Multa.cur, who);
+                    }
                     return order("following " + who, "follow", a, () -> Works.follow(who, 0));
                 },
                 "player string! the name",
                 "seconds int only if the player named a time; else you follow until you are told to stop");
+        tool(
+                "settle",
+                "12",
+                "Move the home of your own life to another place: near another multa, to a position, or to where you stand. Not closer than 100 blocks to named places of players.",
+                Life::settle,
+                "near string another multa, or a building of yours",
+                "at string x y z");
+        tool(
+                "bond",
+                "12",
+                "Change with whom you go: a player as your new boss, or nobody, which makes you a villager with a life of your own. For when your boss lets you go or hands you over to somebody, or when you decide to leave by yourself, for example because you are treated badly. Say it in the chat too.",
+                a -> now(Bond.choose(Multa.cur, text(a, "with", ""), text(a, "why", ""))),
+                "with string! the name of a player, or nobody",
+                "why string in a few words");
+        tool(
+                "share_work",
+                "12",
+                "Hand out parts of what your player has just ordered to the other multas, when the order was meant for several of you. Give each one its part as a complete task. For one building together: draw it first with design, then everybody gets \"build <name>\", code shares out the blocks; others can bring material instead. Do your own part yourself afterwards.",
+                a -> now(Talk.share(a)),
+                "tasks array! one text for each: \"multa-3: chop 64 logs and put them into the chest at 10 64 20\"");
         tool(
                 "task_list",
                 "12345",
@@ -554,9 +695,9 @@ final class Tools {
                     }
                     Brain b = Multa.cur.brain;
                     b.plan(steps);
-                    return now(b.task() == null ? "ok: the list is empty" : "ok: your list:\n" + b.list());
+                    return now(b.task() == null ? "ok: the list is empty" : "ok: your list:\n" + b.list() + b.endless(steps));
                 },
-                "tasks array! short texts in the right order, each with all numbers and places that matter");
+                "tasks array! short texts, each with all numbers and places that matter, in an order that works: what a task needs is fetched or made before it, results are put away after they are there, sleeping comes late, and guarding, following or repeating last");
         tool(
                 "task_done",
                 "12345",
@@ -565,6 +706,88 @@ final class Tools {
                 "result string one short sentence: what came out, positions, what is still missing",
                 "failed boolean true if it cannot be done");
         tool(
+                "view",
+                "12",
+                "What a space is like, measured exactly and said in words. Without arguments: the room you are in (size, doors, openings, holes, windows, floors, what stands in it), or in the open the land around (heights, level free ground to build on, buildings, trees, water). With two corners: everything in that box, with its rooms.",
+                a -> now(View.look(a)),
+                "x int look from here instead, or the first corner of a box",
+                "y int",
+                "z int",
+                "x2 int the opposite corner",
+                "y2 int",
+                "z2 int",
+                "from string a mark instead of x y z",
+                "to string a mark instead of x2 y2 z2",
+                "radius int for open land, 4 to 32, usually 16",
+                "layers boolean true: also draw it in letters, layer by layer; long, only for the exact shape");
+        tool(
+                "mark",
+                "12",
+                "Keep a spot the player shows, under a name: where they stood when they said it, or the block they looked at. Without a name: all marks. For the corners of a building use corner1 and corner2.",
+                a -> now(Marks.mark(a)),
+                "name string",
+                "spot string leave it out for where they stood (\"here\", \"this corner\", \"where I am\"); look only if they speak of the block they look at (\"there\", \"that block\")",
+                "player string whose spot; usually leave it out",
+                "x int only to give the position yourself",
+                "y int",
+                "z int",
+                "remove boolean");
+        tool(
+                "till",
+                "12",
+                "Make a new field in one call: gets a hoe and seeds if they are missing, chooses ground beside water near there, tills it and plants. To harvest later use farm; to plant on a field that exists use plant.",
+                a -> {
+                    BlockPos near = Signs.near(a);
+                    String i = item(a);
+                    return Field.till(i.isEmpty() || i.equals("wheat") ? "wheat_seeds" : i.replaceFirst("^(carrot|potato)e?s$", "$1").replaceFirst("^(beetroot|melon|pumpkin)$", "$1_seeds"), number(a, "count", 9, 1, 128), near == null ? Works.here() : near);
+                },
+                "item string what grows there: wheat_seeds (usual), carrot, potato, beetroot_seeds, melon_seeds, pumpkin_seeds",
+                "count int how many plants, usually 9",
+                "near string me, a building, a mark, a place or \"x y z\"; without it here");
+        tool(
+                "live",
+                "12",
+                "Live your own life at a place while no player needs you: you plan days ahead, gather, build yourself a home and whatever you dream of, put up signs and keep a diary. It goes on by itself, also when everybody has left and after a restart, and hardly costs anything. action=stop when a player calls you back.",
+                Life::live,
+                "place string a named place, a mark or \"here\" (where the player stands)",
+                "wish string what the player would like you to do or build there, in their words",
+                "chests boolean true only if the player allows you to use their chests there too; else you only use your own",
+                "action string start or stop");
+        tool(
+                "diary",
+                "12",
+                "Your diary: what you did, built and thought while you lived your own life. Read it when a player asks what you have been up to; with text you write something down for good.",
+                a -> {
+                    if (a.has("text") && !text(a, "text", "").isBlank()) {
+                        Life.note(text(a, "text", ""));
+                        return now("ok: written into the diary");
+                    }
+                    return now(Life.diary(text(a, "find", ""), number(a, "count", 12, 1, 60)));
+                },
+                "text string to write",
+                "find string only entries with this word",
+                "count int how many entries, usually 12");
+        tool(
+                "write_sign",
+                "12",
+                "Put up a sign and write on it, or write anew on one that stands at the position; without text: read all signs around. Makes the sign itself if there is none. About 60 letters fit on the front, as many more go on the back. Use / for a new line.",
+                Signs::write,
+                "text string what it says",
+                "x int where; or on which sign",
+                "y int",
+                "z int",
+                "near string instead: a mark, a place, a building of yours",
+                "item string which sign, for example oak_sign",
+                "asked boolean true only if the player asked you to change a sign of a player",
+                "radius int for reading");
+        tool(
+                "set_up",
+                "12",
+                "Put a chest, bed, crafting table, furnace, lantern, flower pot or the like at a good free spot, indoors against a wall. Gets the thing first if it is missing.",
+                Signs::setUp,
+                "item string!",
+                "near string a mark, a place, a building of yours or \"x y z\"; without it here");
+        tool(
                 "map",
                 "123",
                 "A map of the blocks close around you, from above and from the side, with exact positions. For when you are stuck.",
@@ -572,52 +795,80 @@ final class Tools {
         tool(
                 "repeat",
                 "12",
-                "Do the same job again and again without an end, for example farm sugar cane all day. It waits until there is something to do, fights off monsters, eats, comes back to this spot, puts things into a chest when the bag gets full, and only ends when the player says so.",
+                "Do the same job, or a whole list of steps in turn, again and again without an end, for example farm sugar cane all day, or: harvest, craft paper, sell it, store the emeralds. It waits until there is something to do, fights off monsters, eats, fetches food from the chests when little is left, repairs or replaces worn tools and armour, closes gates, comes back to this spot, puts things into a chest when the bag gets full, and only ends when the player says so.",
                 a -> {
-                    String t = text(a, "tool", "");
-                    if (!t.matches(REPEATS)) {
-                        return now(Job.FAILED + "only these can be repeated: " + REPEATS.replace("|", ", "));
-                    }
-                    JsonElement e = a.get("args");
-                    JsonObject with = new JsonObject();
+                    List<Works.Step> steps = new ArrayList<>();
+                    JsonElement list = a.get("steps");
+                    boolean several = list != null && !list.isJsonNull() && !(list.isJsonArray() && list.getAsJsonArray().isEmpty());
                     try {
-                        with = e == null || e.isJsonNull()
-                                ? with
-                                : e.isJsonObject() ? e.getAsJsonObject() : JsonParser.parseString(e.getAsString()).getAsJsonObject();
+                        if (several) {
+                            JsonElement l = list.isJsonArray() ? list : JsonParser.parseString(list.getAsString());
+                            l.getAsJsonArray().forEach(x -> steps.add(step(x)));
+                        } else {
+                            JsonObject one = new JsonObject();
+                            one.addProperty("tool", text(a, "tool", ""));
+                            JsonElement e = a.get("args");
+                            one.add("args", e == null || e.isJsonNull() ? new JsonObject() : e);
+                            steps.add(step(one));
+                        }
                     } catch (RuntimeException x) {
-                        return now(Job.FAILED + "args must be the arguments of " + t + ", for example {\"crop\": \"sugar_cane\"}");
+                        return now(Job.FAILED + "not readable; args must be the arguments of the tool, for example {\"crop\": \"sugar_cane\"}, and each step a text such as: craft {\"item\": \"paper\", \"count\": 0}");
                     }
-                    if (t.equals("mine")) {
-                        with.addProperty("unprepared", true);
-                    }
-                    for (String need : ALL.get(t).args()) {
-                        String[] p = need.split(" ", 3);
-                        if (p[1].endsWith("!") && !with.has(p[0])) {
-                            return now(Job.FAILED + t + " needs \"" + p[0] + "\" in args");
+                    for (Works.Step one : steps) {
+                        if (!one.tool().matches(several ? STEPS : REPEATS)) {
+                            return now(Job.FAILED + "only these can be repeated: " + (several ? STEPS : REPEATS).replace("|", ", ") + "; not \"" + one.tool() + "\"");
+                        }
+                        if (one.tool().equals("mine")) {
+                            one.args().addProperty("unprepared", true);
+                        }
+                        for (String need : ALL.get(one.tool()).args()) {
+                            String[] p = need.split(" ", 3);
+                            if (p[1].endsWith("!") && !one.args().has(p[0])) {
+                                return now(Job.FAILED + one.tool() + " needs \"" + p[0] + "\" in " + (several ? "its step" : "args"));
+                            }
                         }
                     }
                     if (!a.has("spot")) {
                         a.addProperty("spot", Things.at(Acts.me().blockPosition()));
                     }
-                    a.add("args", with);
+                    if (!several) {
+                        a.add("args", steps.getFirst().args());
+                    }
                     BlockPos spot = Things.pos(text(a, "spot", "")).immutable();
                     String c = text(a, "chest", "");
                     BlockPos chest = c.isEmpty() ? null : Chests.one(Things.pos(c)).immutable();
-                    if (chest != null && !Chests.isChest(Route.state(Acts.level(), chest)) && spot.closerThan(Acts.me().blockPosition(), 48)) {
+                    if (chest != null && !Chests.isChest(chest) && spot.closerThan(Acts.me().blockPosition(), 48)) {
                         return now(Job.FAILED + "there is no chest at " + Things.at(chest));
                     }
-                    JsonObject args = with;
-                    String what = with.has("crop") ? text(with, "crop", "") : with.has("name") ? text(with, "name", "") : text(with, "item", "");
                     Map<String, Integer> gains = new HashMap<>();
+                    Supply.complete(steps);
+                    int[] at = {0}; // where it goes on after another task
+                    long[] last = new long[steps.size()];
+                    java.util.Arrays.fill(last, -1);
+                    if (a.has("last") && a.get("last").isJsonArray() && a.getAsJsonArray("last").size() == last.length) { // from before a restart
+                        for (int i = 0; i < last.length; i++) {
+                            last[i] = a.getAsJsonArray("last").get(i).getAsLong();
+                        }
+                    }
+                    Runnable kept = () -> {
+                        com.google.gson.JsonArray l = new com.google.gson.JsonArray();
+                        for (long d : last) {
+                            l.add(d);
+                        }
+                        a.add("last", l);
+                        Multa.cur.brain.save();
+                    };
                     return order(
-                            "repeating " + t + (what.isEmpty() ? "" : " " + what) + " at " + Things.at(spot),
+                            "repeating " + (several ? "the list [" + String.join(", ", steps.stream().map(Tools::named).toList()) + "]" : named(steps.getFirst())) + " at " + Things.at(spot),
                             "repeat",
                             a,
-                            () -> Works.repeat(t, args, spot, chest, gains));
+                            () -> Works.repeat(steps, at, last, kept, spot, chest, gains, number(a, "patrol", 0, 0, 48)));
                 },
-                "tool string! " + REPEATS.replace("|", ", "),
+                "tool string for one job: " + REPEATS.replace("|", ", "),
                 "args object the arguments for that tool, for example {\"crop\": \"sugar_cane\"}",
-                "chest string \"x y z\" of the chest for the harvest, if the player wants it stored; else it stays in the bag until that is full");
+                "steps array instead of tool and args, when several things shall be done in turn, over and over: each step one text, the tool and its arguments, for example [\"farm {\\\"crop\\\": \\\"sugar_cane\\\"}\", \"craft {\\\"item\\\": \\\"paper\\\", \\\"count\\\": 0}\", \"trade {\\\"item\\\": \\\"emerald\\\", \\\"pay\\\": \\\"paper\\\", \\\"times\\\": 0}\", \"put {\\\"item\\\": \\\"emerald\\\", \\\"x\\\": 1, \\\"y\\\": 64, \\\"z\\\": 2}\"]. Count 0 means as many as possible. A step may also have \"every\": \"day\" (once per Minecraft day; also \"2 days\", \"3 rounds\") and \"when\": \"day\" or \"night\"; so daily tasks belong in the same list. In a list, craft and a sale (trade with item emerald and pay) fetch their material from the known chests by themselves, a sale goes on until the stock or the villager is used up, and waits for the day. Besides the tools above also take, put, get, go_to, light_up, sleep, equip. It runs without you, and a step with nothing to do is left out for that round",
+                "chest string \"x y z\" of the chest for the harvest, if the player wants it stored; else it stays in the bag until that is full",
+                "patrol int if you shall also guard the place: how many blocks around it your round goes between the work, for example 16; leave it out otherwise");
         tool(
                 "stop_job",
                 "12345",
@@ -653,6 +904,19 @@ final class Tools {
                 "radius int 4 to 32",
                 "count int the most torches to use");
         tool(
+                "forget_place",
+                "12",
+                "Forget a named place of yours when the player wants that. It is then no longer protected.",
+                a -> {
+                    String n = Things.clean(text(a, "name", ""));
+                    if (Settings.world.places.remove(Settings.key(n)) == null) {
+                        return now(Job.FAILED + "you have no place called " + n + " that you may forget; your home and common places are changed with commands");
+                    }
+                    Settings.save();
+                    return now("ok: forgotten");
+                },
+                "name string!");
+        tool(
                 "off_duty",
                 "12",
                 "End your standing order (guarding, following or repeating), when the player wants you to stop it, stay somewhere or go away.",
@@ -664,9 +928,11 @@ final class Tools {
         tool(
                 "mine",
                 "12",
-                "Find, dig and collect many blocks of a kind out in the world, in one call; trees are cut down whole. Never takes anything from chests. This is the tool for \"chop wood\" or \"dig 20 sand\".",
+                "Find, dig and collect many blocks of a kind out in the world, in one call; trees are cut down whole. Never takes anything from chests. This is the tool for \"chop wood\" or \"dig 20 sand\". Not for ores or for \"resources\": trip does that, and safely.",
                 a -> {
-                    String name = text(a, "name", "");
+                    String said = Things.clean(text(a, "name", ""));
+                    // in the ground it is called stone
+                    String name = said.equals("cobblestone") ? "stone" : said.equals("cobbled_deepslate") ? "deepslate" : text(a, "name", "");
                     var kind = Works.named(name);
                     String short_ = Settings.now.level > 1 || text(a, "unprepared", "").equalsIgnoreCase("true")
                             ? null
@@ -684,17 +950,46 @@ final class Tools {
                 "unprepared boolean true to start although your tools will not last, when better ones cannot be had",
                 ASKED);
         tool(
+                "trip",
+                "12",
+                "The right tool for \"get me resources\", for diamonds, iron and other ores, for \"get yourself iron armor\", and for \"go back to the mine\"; one call is enough, also with an empty bag: it gets wood, food and tools by itself. A longer job out in the world, for more of something than lies around: it digs, tunnels, cuts or hunts for minutes without you, takes other useful things along, keeps the good tools for what needs them, sets torches, and remembers its spot. It stops and tells you the facts when something has to be decided: tools or food run out, the bag is full, something useful is in sight, nothing more is found. You solve that with the other tools and call it with action=go_on; it walks back to the spot and continues with what was reached.",
+                a -> trip(a),
+                "action string start, go_on or end; empty is start",
+                "goal string what to bring, for example diamond, raw_iron, cobblestone, log, sand, leather; or a creature; or resources (a bit of everything from below); or iron_armor (makes itself a pickaxe and a full set of iron)",
+                "style string for ores and stone: mine (the usual: stairs down and corridors of its own, closed against caves, water and lava, with torches; safe; works with an empty bag too, it gets wood and makes its tools, and iron armor before it goes deep; brings the other ores along) or caves (looks around in open caves: finds more at once, but monsters and getting lost are likely; only if asked for or well equipped)",
+                "mine string which of your mines to go on in: its number, or new; empty is the nearest one, which continues where it stopped",
+                "count int how many in all",
+                "also string what else to take when it is in sight, with commas, for example iron,coal,redstone; for mining, iron and coal let you make new tools down there",
+                "junk string what to throw away when the bag gets full, for example cobbled_deepslate,tuff,gravel,dirt,diorite,andesite,granite",
+                "height int the height to dig at, if you know a better one than usual",
+                "sure boolean true to start after you have read what is missing");
+        tool(
                 "attack",
                 "12",
-                "Hunt creatures of a kind and collect what they drop; stops when badly hurt. Players, pets, villagers and animals at protected places are safe from you.",
+                "Hunt creatures of a kind and collect what they drop; stops when badly hurt. Pets, villagers and animals near named places are safe from you. With the name of a player or a multa: count blows, no more; think twice.",
                 a -> Works.hunt(text(a, "creature", ""), number(a, "count", 1, 1, 30)),
                 "creature string! for example zombie or cow",
                 "count int how many");
         tool(
                 "sleep",
                 "12",
-                "Walk to the nearest free bed and sleep there until the morning. From then on you come back at this bed after dying. By day you cannot sleep, but the bed counts all the same.",
-                a -> Works.sleep());
+                "Walk to a free bed and sleep there until the morning: the nearest one to you, or with near the one beside the player (near=me), a building, a place or a position. From then on you come back at this bed after dying. By day you cannot sleep, but the bed counts all the same.",
+                a -> {
+                    String n = text(a, "near", "");
+                    ServerPlayer p = Works.player(n);
+                    BlockPos b = n.isBlank() ? null : n.matches("(?i)me|player") ? Marks.feet() : p != null && p.level() == Acts.level() ? p.blockPosition() : Plans.where(n);
+                    return !n.isBlank() && b == null ? now(Job.FAILED + "I do not know where " + n + " is") : Works.sleep(b);
+                },
+                "near string me (the player), the name of a player, a building, a named place, a mark or \"x y z\"; without it the nearest bed to you");
+        tool(
+                "travel",
+                "12",
+                "Go into another dimension and come back: through the nearest portal you see or remember; to the Nether you also build and light a portal if you know none (14 obsidian, flint_and_steel). Positions mean something else in every dimension; what you remember is kept for each of them.",
+                a -> {
+                    String d = Portals.named(text(a, "to", ""));
+                    return d == null ? now(Job.FAILED + "to must be nether, overworld or end") : Portals.travel(d);
+                },
+                "to string! nether, overworld or end");
         tool(
                 "use_block",
                 "12",
@@ -706,8 +1001,14 @@ final class Tools {
                             return now(Job.FAILED + "no " + item(a) + " in the bag");
                         }
                         String used = Acts.use(p);
+                        opened = p.immutable();
+                        if (Job.ok(used)) {
+                            Used.touch(p);
+                        }
                         return Job.ok(used) && Acts.me().containerMenu != Acts.me().inventoryMenu
-                                ? now("ok: a window opened; " + window().substring(4))
+                                ? now(Settings.now.level <= 2 && Chests.isChest(p)
+                                        ? "ok: opened; it holds " + Things.list(Chests.note(p).items) + ". Use take and put with several names at once, they do it in one call"
+                                        : "ok: a window opened; " + window().substring(4))
                                 : now(used);
                     });
                 },
@@ -716,24 +1017,87 @@ final class Tools {
                 "z int!",
                 "item string something to use on it");
         tool(
+                "design",
+                "12",
+                "Draw a building as named parts; code works out every block and shows it to you as letters. For anything that is more than one simple shape; a single arch, sphere, pyramid, house and so on goes straight to build with shape. Without a name it lists your designs. Seen from the front: x to the right, y up, z away from you, 0,0,0 is the lowest corner in front on the left. Then look, change parts, and build.",
+                Plans::design,
+                "name string",
+                "parts array each part one text: \"name: kind key=value ...\". Kinds: " + Design.KINDS + ". Keys: size=9x4x7 (width x height x depth) or radius=6; block=oak_planks (or a role from materials); on=<earlier part> (stands on it, centred, and takes its width and depth if there is no size); at=x,y,z (from 0,0,0, or from the corner of of=<part>); hollow=yes; overhang=1; for door and windows side=front/back/left/right/all, every=3, size, up, offset. Example: [\"base: floor size=9x1x7 block=cobblestone\", \"walls: walls size=9x4x7 on=base block=wall\", \"door: door side=front block=oak_door\", \"windows: windows every=3\", \"roof: roof style=gable on=walls overhang=1 block=spruce_stairs\"]",
+                "change array only these parts new, the others stay; \"-name\" takes a part away",
+                "materials string roles or swaps, for example wall=oak_planks,frame=oak_log");
+        tool(
+                "copy_building",
+                "12",
+                "Remember a building that stands in the world, block by block, to build it again somewhere else, turned, with other blocks or changed. Everything that hangs together with that block is taken; or give two corners.",
+                Plans::copy,
+                "name string",
+                "x int one of its blocks; without a position the one the player looks at",
+                "y int",
+                "z int",
+                "x2 int the other corner, if you want exactly a box",
+                "y2 int",
+                "z2 int",
+                "from string instead of positions: the mark of one corner",
+                "to string the mark of the opposite corner; if the player stood on the ground at both, the whole height is taken");
+        tool(
+                "view_building",
+                "12",
+                "See a design as letters from a side or cut open, or only what is not yet as drawn.",
+                Plans::view,
+                "name string!",
+                "side string front, back, left, right, top, cuts like y=2 or x=4, several with commas; or differences: what is missing or wrong at the place where it was built");
+        tool(
                 "build",
                 "12",
-                "Build a simple shape from one kind of block in your bag. The position is the corner with the smallest x, y and z.",
-                a -> Works.build(
-                        text(a, "shape", "box").toLowerCase(),
-                        pos(a),
-                        number(a, "width", 1, 1, 64),
-                        number(a, "height", 1, 1, 64),
-                        number(a, "depth", 1, 1, 64),
-                        item(a)),
-                "shape string! box (solid; also wall, floor, pillar), walls (hollow with a door hole) or house (walls and roof)",
-                "item string! the block",
-                "x int!",
-                "y int!",
-                "z int!",
-                "width int! along x",
-                "height int! along y",
-                "depth int! along z");
+                "Build a design (name) or a simple shape. Does everything itself: gets the material and tools (chests, mining, crafting), clears the ground, sets up scaffolding and takes it down, checks at the end. Call it again with the same name to go on after a break or to mend it.",
+                Plans::build,
+                "name string a design or copy",
+                "shape string instead of a name: box, floor, wall, walls, house, sphere, dome, pyramid, cylinder, tower, cone, arch",
+                "item string the block, for a shape",
+                "materials string for a design or copy in other blocks: stone_bricks=oak_planks,glass=white_wool",
+                "width int",
+                "height int",
+                "depth int",
+                "radius int for sphere, dome, cylinder, tower, cone",
+                "hollow boolean",
+                "x int the middle of its ground (for box, walls, house, floor, wall: the corner with the smallest x and z); without a position where the player looks",
+                "y int the lowest layer",
+                "z int",
+                "from string instead of x y z: from where the next three are counted: me (the player, where they stood when they said it), original (for a copy: where it was copied from), a mark, a named place, another building, or \"x y z\"",
+                "forward int so many free blocks between that and the building, the way the player looked; from a building: behind its front; negative is towards the player, or in front of it",
+                "right int so many blocks to the right, negative to the left; without forward these are free blocks in between",
+                "up int so high above or below; without it it stands on the ground",
+                "mirror boolean left and right changed over",
+                "at string instead of x y z: the mark where the middle of its ground shall be",
+                "turn string right, left or around: turned from how it would stand (a copy: from the original); or north, east, south, west: the way one looks at its front; usually leave it out",
+                "show boolean true: only show the place with lights and ask first",
+                "gather boolean false: only use what is in the bag",
+                "foundation boolean false: no walls down to the ground where it stands on a slope",
+                "asked boolean true only if the player said that what stands there may go");
+        tool(
+                "road",
+                "12",
+                "Build a road from one place to another: finds the line that climbs least, sets the blocks into the ground, cuts through hills, crosses water and ravines on a bridge with rails, and puts torches beside it. Gathers the material. Call it again with the same name to go on or to mend it.",
+                Land::road,
+                "to string! a named place, a mark, a building of yours, or \"x y z\"",
+                "from string the same; without it from where you stand",
+                "name string how it is called, for example road_to_mine",
+                "block string cobblestone if you leave it out; planks for a bridge",
+                "width int 1 to 5, usually 2",
+                "lights boolean false: without torches",
+                "gather boolean false: only use what is in the bag");
+        tool(
+                "level_ground",
+                "12",
+                "Make the land flat, for a village square, a field or a big building: takes hills and trees away and fills hollows up.",
+                Land::level,
+                "at string the middle: a named place, a mark, a building of yours, or \"x y z\"; without it where you stand",
+                "width int! west to east, up to 32",
+                "depth int north to south",
+                "height int the height to stand at; without it the one that moves the least earth",
+                "block string what hollows are filled with, dirt if you leave it out",
+                "name string how it is called, to go on with it later",
+                "gather boolean false: only use what is in the bag");
         tool(
                 "fish",
                 "12",
@@ -750,10 +1114,33 @@ final class Tools {
         tool(
                 "trade",
                 "12",
-                "Without an item: what villagers nearby offer. With an item: buy it, paid from your bag.",
-                a -> Works.trade(item(a), number(a, "times", 1, 1, 64)),
-                "item string what to buy",
-                "times int how often");
+                "Villagers. Empty: walks to all with a job and reads their offers, with enchantments of books. find: who trades something, for example \"efficiency\"; stops at the first and buys nothing. item: finds it and buys it, paid from your bag. Offers you have read are remembered. They only trade by day, and one without a job has no offers.",
+                a -> {
+                    String find = text(a, "find", ""), buy = text(a, "item", "");
+                    Job j = Market.visit(buy.isEmpty() ? find : buy, buy.isEmpty() ? 0 : number(a, "times", 1, 0, 1000) == 0 ? 1000 : number(a, "times", 1, 0, 1000),
+                            text(a, "again", "").equalsIgnoreCase("true"), text(a, "pay", ""));
+                    return text(a, "back", "").equalsIgnoreCase("true") ? Market.back(j) : j;
+                },
+                "find string words to look for, for example efficiency 4, mending, or wheat",
+                "item string what to buy, in the same way, for example enchanted_book efficiency",
+                "times int how often to buy; 0 for as often as possible",
+                "pay string only offers paid with this, for example item emerald with pay paper sells paper",
+                "again boolean true to look anew although you know the answer from before",
+                "back boolean true to walk back here afterwards");
+        tool(
+                "place_memory",
+                "12",
+                "Your list of what is where in your named places. Chests you open and traders whose offers you read are on it by themselves. Add by yourself whatever is worth finding again: what a chest is for, a special villager, a machine, a farm, an entrance, a way in; change it when it is no longer true, remove what is gone. go_to walks straight to any of these names.",
+                a -> now(switch (text(a, "action", "read")) {
+                    case "add", "edit", "change" -> Spots.add(text(a, "place", ""), text(a, "name", ""), text(a, "at", ""), text(a, "what", ""));
+                    case "remove", "delete" -> Spots.remove(text(a, "name", ""));
+                    default -> Spots.read(text(a, "place", ""));
+                }),
+                "action string read, add (also changes the one with this name) or remove; empty is read",
+                "place string the named place it belongs to; empty: for read all of them, for add the nearest",
+                "name string what you call it, for example mending villager or chest for ores",
+                "at string x y z; empty is where you stand; for a villager words from its offers, for example mending, then it is found even after it walked on",
+                "what string what is there or how to use it, short");
         tool(
                 "chests",
                 "12",
@@ -765,10 +1152,31 @@ final class Tools {
                 },
                 "radius int up to 48");
         tool(
+                "inventories",
+                "12",
+                "Your memory of every chest, barrel, terminal, furnace, crafting station and machine you ever opened, in this world, with position, contents, what you did there and how old that is. Costs no walking. It fills by itself whenever you use one. With refresh=true you go and look into all chests around again, also those never opened.",
+                a -> {
+                    if (a.has("note") && a.has("x")) {
+                        return now(Used.note(pos(a), text(a, "note", "")));
+                    }
+                    String find = text(a, "find", "");
+                    BlockPos p = Acts.me().blockPosition();
+                    return text(a, "refresh", "").equalsIgnoreCase("true")
+                            ? then(Chests.look(p, number(a, "radius", 32, 2, 48)), () -> now(Used.list(find)))
+                            : now(Used.list(find));
+                },
+                "find string only those with these words: an item, a block, or what you did, for example iron_ingot or craft",
+                "refresh boolean true to look into all chests around again first",
+                "radius int for refresh, up to 48; usually 32",
+                "note string with x y z: write down what this block is good for or how it is used",
+                "x int",
+                "y int",
+                "z int");
+        tool(
                 "take",
                 "12",
                 "Take items out of chests, several kinds in one call. Without a position it goes to all known chests nearby that hold them.",
-                a -> a.has("x") ? chest(a, true) : chests(a, true),
+                a -> each(text(a, "item", ""), a.has("x") ? chest(a, true) : chests(a, true)),
                 "item string! an item, several with commas such as coal,raw_iron,raw_gold, a group such as food, or all",
                 "count int how many of each, else all of it",
                 "x int the chest, if it must be a certain one",
@@ -792,6 +1200,13 @@ final class Tools {
                 a -> new Works.Get(item(a), number(a, "count", 1, 1, 640), java.util.Set.of()),
                 "item string! for example iron_pickaxe or bread",
                 "count int how many you want to have in the bag");
+        tool(
+                "request",
+                "12",
+                "Let a storage network (AE2 or Refined Storage) make something from its patterns, wait for it and take it. Which items it can make you see in the list of chests; everything else in it you take and put like in a chest, and craft uses its crafting grid by itself.",
+                a -> Net.request(item(a), number(a, "count", 1, 1, 100000)),
+                "item string!",
+                "count int");
         tool(
                 "sort_chests",
                 "1",
@@ -820,9 +1235,9 @@ final class Tools {
         tool(
                 "guard",
                 "1",
-                "Guard a spot or a player: stay there and fight monsters that come near. It goes on until you are told to stop.",
+                "Sentry: guard a place or a player. At a place you walk rounds and go for monsters before they get close; with a player you stay close and fight. It goes on until you are told to stop. To guard and farm at once use repeat with patrol.",
                 a -> {
-                    String at = text(a, "place", "");
+                    String at = text(a, Works.player(text(a, "player", "")) != null ? "player" : "place", ""); // some name the player beside the spot he stands on
                     boolean person = !at.isEmpty() && (Works.player(at) != null || a.has("person"));
                     BlockPos spot =
                             at.isEmpty() || person ? Acts.me().blockPosition().immutable() : place(at);
@@ -833,14 +1248,15 @@ final class Tools {
                         a.addProperty("place", Things.at(spot));
                     }
                     return s > 0
-                            ? Works.guard(spot, person ? at : "", s)
+                            ? Works.guard(spot, person ? at : "", s, number(a, "patrol", 16, 0, 48))
                             : order(
                                     "guarding " + (person ? at : Things.at(spot)),
                                     "guard",
                                     a,
-                                    () -> Works.guard(spot, person ? at : "", 0));
+                                    () -> Works.guard(spot, person ? at : "", 0, number(a, "patrol", 16, 0, 48)));
                 },
                 "place string a named place, a player to stay with, or \"x y z\"; else here",
+                "patrol int how many blocks around the place your round goes, up to 48; usually 16; 0 to stand still",
                 "seconds int only if the player named a time");
         tool(
                 "deliver",
@@ -930,18 +1346,34 @@ final class Tools {
                 return now(Job.FAILED + name + " needs \"" + p[0] + "\"");
             }
         }
-        if (level < 3 && !name.matches("window|move_item|close_window|press_button|look|say|wait|note_.*|recipe|find_item")
+        if (level < 3 && !name.matches("window|move_item|quick_move|close_window|press_button|trip|look|say|wait|note_.*|recipe|find_item")
                 && Acts.me().containerMenu != Acts.me().inventoryMenu) {
             Acts.me().closeContainer(); // nobody walks around with an open window
         }
+        Used.doing(name, args);
         try {
             return t.run.apply(args);
+        } catch (Unknown e) {
+            return now(Job.FAILED + e.getMessage());
         } catch (NumberFormatException | ArrayIndexOutOfBoundsException e) {
             return now(Job.FAILED + "a number or position in the call is not readable");
         }
     }
 
     // ---- what the tools need
+
+    /** With another way for when the first does not work. */
+    static Job then(Job first, Supplier<Job> second, java.util.function.Function<String, Job> otherwise) {
+        return new Job.Script() {
+            private int step;
+
+            @Override
+            Job next() {
+                step++;
+                return step == 1 ? first : step == 2 ? Job.ok(last) ? second.get() : otherwise.apply(last) : done(last);
+            }
+        };
+    }
 
     static Job then(Job first, Supplier<Job> second) {
         return new Job.Script() {
@@ -984,6 +1416,8 @@ final class Tools {
                 + Math.round(Acts.me().getHealth()) + "/20; food "
                 + Acts.me().getFoodData().getFoodLevel() + "/20; "
                 + Multa.cur.brain.post()
+                + (Multa.cur.brain.trip == null || Multa.cur.brain.trip.running ? "" : Multa.cur.brain.trip.line() + "; ")
+                + (Route.hush() ? "deep dark: a warden hears every noise and kills at once; I sneak here by myself; do not dig, build, fight or open chests, and leave unless you follow or guard a player; " : "")
                 + (t < 12500 ? "day" : t < 23500 ? "night" : "dawn") + "]";
     }
 
@@ -1013,7 +1447,7 @@ final class Tools {
                         + Guard.dimension(Acts.level()).replace("minecraft:", "") + ", facing " + facing()
                         + ". In front: " + front() + ".");
         List<String> places = new ArrayList<>();
-        Settings.world.places.forEach((n, p) -> {
+        Settings.world.places().forEach((n, p) -> {
             if (p.dimension.equals(Guard.dimension(Acts.level()))) {
                 BlockPos q = new BlockPos(p.x, p.y, p.z);
                 places.add((n.equals(Multa.cur.is.home) ? "your home" : n) + " at " + Things.at(q) + ", " + where(q));
@@ -1026,7 +1460,7 @@ final class Tools {
         for (ServerPlayer p : Companion.server.getPlayerList().getPlayers()) {
             if (p != Acts.me()) {
                 people.add(p.getGameProfile().name()
-                        + (p.level() == Acts.level() ? " " + where(p.blockPosition()) : " in another dimension"));
+                        + (!Bond.knows(Multa.cur, p) ? " (you do not know where)" : p.level() == Acts.level() ? " " + where(p.blockPosition()) : " in another dimension"));
             }
         }
         out.append("\nPlayers: ")
@@ -1148,7 +1582,7 @@ final class Tools {
                                 < hit.getLocation().distanceToSqr(eye)
                         && Acts.me().isWithinEntityInteractionRange(creature.getEntity(), 0);
                 if (left && mob) {
-                    String no = Guard.spares(creature.getEntity());
+                    String no = Guard.forbids(creature.getEntity());
                     if (no != null) {
                         return FAILED + no;
                     }
@@ -1217,7 +1651,12 @@ final class Tools {
         if (s.isDamageableItem()) {
             more.add((s.getMaxDamage() - s.getDamageValue()) + " of " + s.getMaxDamage() + " uses left");
         }
-        for (var e : s.getEnchantments().entrySet()) {
+        var potion = s.get(net.minecraft.core.component.DataComponents.POTION_CONTENTS);
+        if (potion != null) {
+            potion.potion().flatMap(p -> p.unwrapKey()).ifPresent(k -> more.add(k.identifier().getPath()));
+        }
+        var stored = s.getOrDefault(net.minecraft.core.component.DataComponents.STORED_ENCHANTMENTS, net.minecraft.world.item.enchantment.ItemEnchantments.EMPTY); // in a book
+        for (var e : java.util.stream.Stream.concat(s.getEnchantments().entrySet().stream(), stored.entrySet().stream()).toList()) {
             more.add(e.getKey().unwrapKey().map(k -> k.identifier().getPath()).orElse("enchanted") + " " + e.getIntValue());
         }
         return Things.id(s) + (more.isEmpty() ? "" : " (" + String.join(", ", more) + ")");
@@ -1247,15 +1686,211 @@ final class Tools {
                                 ? "crafting table: 0 = result, 1-9 = 3x3 grid (row by row), 10-45 = your bag"
                                 : menu instanceof AbstractFurnaceMenu
                                         ? "furnace: 0 = what is smelted, 1 = fuel, 2 = result, 3-38 = your bag"
-                                        : net.minecraft.core.registries.BuiltInRegistries.MENU.getKey(menu.getType()).getPath() + " window: 0-" + (menu.slots.size() - 37) + " = inside, then your bag; you have " + Acts.me().experienceLevel + " levels")
-                + ". Filled slots: ");
+                                        : Things.name(net.minecraft.core.registries.BuiltInRegistries.MENU.getKey(menu.getType())) + " window, from top to bottom; you have " + Acts.me().experienceLevel + " levels." + inside(menu) + "\nYour bag")
+                + (own || menu instanceof net.minecraft.world.inventory.AnvilMenu || menu instanceof CraftingMenu || menu instanceof AbstractFurnaceMenu ? ". Filled slots: " : ": "));
         List<String> full = new ArrayList<>();
+        boolean known = own || menu instanceof net.minecraft.world.inventory.AnvilMenu || menu instanceof CraftingMenu || menu instanceof AbstractFurnaceMenu;
         for (Slot s : menu.slots) {
-            if (s.hasItem()) {
+            if (s.hasItem() && (known || Acts.mine(s))) {
                 full.add(s.index + ": " + s.getItem().getCount() + " " + Things.id(s.getItem()));
             }
         }
         return out.append(full.isEmpty() ? "none" : String.join(", ", full)).toString();
+    }
+
+    private static List<String> names(String list) {
+        return new ArrayList<>(Arrays.stream(list.split("[,;]")).map(Things::clean).filter(s -> !s.isEmpty()).toList());
+    }
+
+    private static Job trip(JsonObject a) {
+        Brain b = Multa.cur.brain;
+        String action = Things.clean(text(a, "action", ""));
+        boolean on = action.matches("go_on|continue|resume");
+        if (action.matches("end|stop|cancel")) {
+            String r = b.trip == null ? Job.FAILED + "there is no trip" : "ok: ended; " + b.trip.got + " of " + b.trip.count + " " + b.trip.goal;
+            b.trip = null;
+            b.save();
+            return now(r);
+        }
+        if (on && b.trip == null) {
+            return now(Job.FAILED + "there is no trip to go on with; start one with goal and count");
+        }
+        Trip t = on ? b.trip : new Trip();
+        if (!on) {
+            t.goal = Things.clean(text(a, "goal", ""));
+            t.count = number(a, "count", 1, 1, 2304);
+            if (t.goal.isEmpty()) {
+                return now(Job.FAILED + "what is the goal?");
+            }
+            String full = Things.full(t.goal);
+            boolean creature = net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE.keySet().stream()
+                    .anyMatch(i -> Things.means(t.goal, Things.name(i)));
+            boolean block = net.minecraft.core.registries.BuiltInRegistries.BLOCK.stream()
+                    .anyMatch(x -> Trip.source(t.goal).test(x.defaultBlockState()));
+            if (!block && !creature && !t.open() && !Recipes.DROPS.containsKey(full)) {
+                return now(Job.FAILED + t.goal + " is neither dug nor dropped by a creature as far as I know. Name what lies in the world, for example raw_iron instead of iron_ingot; craft and smelt make the rest");
+            }
+            t.how = block || t.open() ? "mine" : "hunt";
+            t.way = Acts.me().getDirection().getSerializedName();
+        }
+        if (a.has("also")) {
+            t.also = names(text(a, "also", ""));
+        }
+        if (a.has("style")) {
+            t.style = Things.clean(text(a, "style", ""));
+        }
+        if (a.has("mine")) {
+            t.mine = Things.clean(text(a, "mine", ""));
+        }
+        if (a.has("junk")) {
+            t.junk = names(text(a, "junk", ""));
+        }
+        if (a.has("height")) {
+            t.height = number(a, "height", 999, -2048, 2048);
+        }
+        if (on && t.unable() instanceof String s) {
+            return now(s);
+        }
+        String no = on || text(a, "sure", "").equalsIgnoreCase("true") && (b.briefed.equals(t.goal) || !b.busyWithModel()) ? null : t.unprepared();
+        if (no != null) {
+            b.briefed = t.goal; // it can only be sure once it has read this
+            return now(no);
+        }
+        b.trip = t;
+        b.save();
+        armour(); // what protects belongs on the body, not into the bag
+        return t.start(on);
+    }
+
+    /** The window of a mod: no tool of ours knows what it does. */
+    static boolean unknown() {
+        var menu = Acts.me().containerMenu;
+        return menu != Acts.me().inventoryMenu
+                && !net.minecraft.core.registries.BuiltInRegistries.MENU
+                        .getKey(menu.getType())
+                        .getNamespace()
+                        .equals("minecraft");
+    }
+
+    /** Every place in the window that is not the bag, in the order one would read it, with what an empty one would take. */
+    private static String inside(net.minecraft.world.inventory.AbstractContainerMenu menu) {
+        List<Slot> all = new ArrayList<>(menu.slots.stream().filter(s -> !Acts.mine(s) && s.isActive()).toList());
+        all.sort(java.util.Comparator.comparingInt((Slot s) -> s.y).thenComparingInt(s -> s.x));
+        List<ItemStack> mine = new ArrayList<>();
+        for (int i = 0; i < 36; i++) {
+            ItemStack s = Acts.me().getInventory().getItem(i);
+            if (!s.isEmpty() && mine.stream().noneMatch(m -> m.getItem() == s.getItem())) {
+                mine.add(s);
+            }
+        }
+        StringBuilder out = new StringBuilder();
+        int row = Integer.MIN_VALUE;
+        String before = "";
+        List<Integer> same = new ArrayList<>();
+        for (Slot s : all) {
+            String what = role(s);
+            if (s.hasItem()) {
+                what = s.getItem().getCount() + " " + Things.id(s.getItem()) + what;
+            } else {
+                List<String> takes = mine.stream().filter(s::mayPlace).map(Things::id).toList();
+                what = "empty" + what + (takes.size() == mine.size() && !mine.isEmpty()
+                        ? ""
+                        : takes.isEmpty() ? ", takes nothing you carry" : ", takes " + cut(String.join("/", takes), 120));
+            }
+            if (s.y == row && what.equals(before) && !s.hasItem()) {
+                same.add(s.index);
+                continue;
+            }
+            out.append(more(same));
+            out.append(s.y != row ? "\n" : " | ").append("slot ").append(s.index).append(": ").append(what);
+            row = s.y;
+            before = what;
+        }
+        out.append(more(same));
+        List<String> numbers = new ArrayList<>();
+        var data = ((multa.companion.mixin.MenuAccess) menu).multa$data();
+        for (int i = 0; i < Math.min(24, data.size()); i++) {
+            if (data.get(i).get() != 0) {
+                numbers.add(i + "=" + data.get(i).get());
+            }
+        }
+        String self = itself();
+        if (!self.isEmpty()) {
+            out.append("\nThe block itself says: ").append(self);
+        }
+        return out + (numbers.isEmpty() ? "" : "\nNumbers the window shows (progress, energy, settings; look again to see which change): " + String.join(", ", numbers));
+    }
+
+    private static String more(List<Integer> same) {
+        String r = same.isEmpty()
+                ? ""
+                : same.size() == 1 ? " (slot " + same.getFirst() + " too)" : " (" + same.size() + " more: " + same.getFirst() + " to " + same.getLast() + ")";
+        same.clear();
+        return r;
+    }
+
+    /** What a place is for, as far as its maker says so. */
+    private static String role(Slot s) {
+        String n = s.getClass().getSimpleName().toLowerCase();
+        return n.matches(".*(output|result).*") ? " (output)" : n.contains("upgrade") ? " (upgrades)" : n.contains("fuel") ? " (fuel)" : "";
+    }
+
+    /** The block whose window is open. */
+    private static BlockPos opened;
+
+    /** Energy, progress and the like, which the window of a machine shows as bars and the block keeps as numbers. */
+    private static String itself() {
+        var e = opened == null || !opened.closerThan(Acts.me().blockPosition(), 9) ? null : Acts.level().getBlockEntity(opened);
+        if (e == null || !unknown()) {
+            return "";
+        }
+        List<String> out = new ArrayList<>();
+        try {
+            numbers("", e.saveWithoutMetadata(Acts.level().registryAccess()), out, 0);
+        } catch (RuntimeException x) { // not every mod can be asked like that
+            Companion.LOG.debug("no data of {}", opened, x);
+        }
+        return cut(String.join(", ", out), 500);
+    }
+
+    private static void numbers(String path, net.minecraft.nbt.CompoundTag tag, List<String> out, int deep) {
+        for (String k : new java.util.TreeSet<>(tag.keySet())) {
+            var v = tag.get(k);
+            if (v instanceof net.minecraft.nbt.CompoundTag c && deep < 2 && !k.matches("(?i).*(item|inv|slot|components).*")) {
+                numbers(path + k + ".", c, out, deep + 1);
+            } else if (v instanceof net.minecraft.nbt.NumericTag n
+                    && (n.doubleValue() != 0 || k.matches("(?i).*(energy|power|progress|fuel|amount).*"))
+                    && out.size() < 24) {
+                out.add(path + k + "=" + (n.doubleValue() == Math.rint(n.doubleValue()) ? "" + n.longValue() : "" + n.doubleValue()));
+            } else if (v instanceof net.minecraft.nbt.StringTag t && k.matches("(?i).*(fluid|mode|state|^id$).*") && deep > 0) {
+                out.add(path + k + "=" + t.value());
+            }
+        }
+    }
+
+    private static final String STOCK = Job.FAILED + "not slot by slot out of a chest: call take or put with the names of all you want, for example item=iron_pickaxe,torch,bread; one call does it";
+
+    private static boolean stock(net.minecraft.world.inventory.AbstractContainerMenu menu) {
+        return Settings.now.level <= 2 && !Multa.cur.brain.manual && opened != null && menu != Acts.me().inventoryMenu && Chests.isChest(opened);
+    }
+
+    private static String quickMove(int slot) {
+        var menu = Acts.me().containerMenu;
+        if (menu == Acts.me().inventoryMenu) {
+            return Job.FAILED + "no window is open";
+        }
+        if (slot < 0 || slot >= menu.slots.size() || !menu.getSlot(slot).hasItem()) {
+            return Job.FAILED + "there is nothing in that slot; see window";
+        }
+        if (stock(menu)) {
+            return STOCK;
+        }
+        Slot s = menu.getSlot(slot);
+        String kind = Things.id(s.getItem());
+        int had = s.getItem().getCount();
+        Acts.click(slot, 0, ContainerInput.QUICK_MOVE);
+        int left = s.hasItem() && Things.id(s.getItem()).equals(kind) ? s.getItem().getCount() : 0;
+        return left == had ? Job.FAILED + "it has no place on the other side; " + window() : "ok: moved " + (had - left) + " " + kind + "; " + window().substring(4);
     }
 
     private static String moveItem(int from, int to, int count) {
@@ -1264,11 +1899,14 @@ final class Tools {
             return Job.FAILED + "there is no such slot; see window";
         }
         Slot a = menu.getSlot(from), b = menu.getSlot(to);
-        if (Settings.now.level <= 2 && b.container instanceof net.minecraft.world.inventory.CraftingContainer) {
+        if (Settings.now.level <= 2 && !Multa.cur.brain.manual && b.container instanceof net.minecraft.world.inventory.CraftingContainer) {
             return Job.FAILED + "do not craft slot by slot; call craft with the finished item, it makes any number in one call";
         }
-        if (Settings.now.level <= 2 && menu instanceof AbstractFurnaceMenu) {
+        if (Settings.now.level <= 2 && !Multa.cur.brain.manual && menu instanceof AbstractFurnaceMenu) {
             return Job.FAILED + "do not run furnaces slot by slot; call smelt, it fills all furnaces, waits and collects in one call";
+        }
+        if (stock(menu)) {
+            return STOCK;
         }
         if (!a.hasItem()) {
             return Job.FAILED + "slot " + from + " is empty";
@@ -1305,7 +1943,7 @@ final class Tools {
     }
 
     /** Puts on whatever is better than what it wears. */
-    private static String armour() {
+    static String armour() {
         List<String> order = List.of("leather", "golden", "chainmail", "copper", "turtle", "iron", "diamond", "netherite");
         java.util.function.ToIntFunction<ItemStack> worth =
                 s -> s.isEmpty() ? -1 : order.indexOf(Things.id(s).replaceAll("_.*", "")) * 10 + s.getEnchantments().size();
@@ -1388,28 +2026,76 @@ final class Tools {
             }
         }
         return out.isEmpty()
-                ? Job.FAILED + "no " + wish + " in any chest you have looked into"
+                ? Job.FAILED + "no " + wish + " in any chest you have looked into" + Chests.unopened()
                 : "ok: " + String.join("; ", out);
     }
 
     private static BlockPos place(String wish) {
         String to = Things.clean(wish).equals("home") && !Multa.cur.is.home.isEmpty() ? Multa.cur.is.home : wish;
-        for (var e : Settings.world.places.entrySet()) {
+        for (var e : Settings.world.places().entrySet()) {
             if (Things.clean(e.getKey()).equals(Things.clean(to))
                     && e.getValue().dimension.equals(Guard.dimension(Acts.level()))) {
                 return new BlockPos(e.getValue().x, e.getValue().y, e.getValue().z);
             }
         }
+        if (!to.trim().matches("-?[\\d.]+([ ,]+-?[\\d.]+){2}")) {
+            throw new Unknown(wish);
+        }
         return Things.pos(to);
+    }
+
+    /** A place nobody has told it about. */
+    static final class Unknown extends RuntimeException {
+        Unknown(String name) {
+            super("you know no place and no player called \"" + name + "\"");
+        }
     }
 
     static Job goTo(String to) {
         ServerPlayer p = Works.player(to);
         if (p != null && p.level() != Acts.level()) {
-            return now(Job.FAILED + to + " is in another dimension");
+            if (Life.on() && !Life.active()) {
+                Companion.log(Life.end());
+            }
+            return then(Portals.travel(Guard.dimension(p.level())), () -> goTo(to));
         }
-        BlockPos at = p != null ? p.blockPosition() : place(to.replaceAll("[^A-Za-z0-9_ .,-]", ""));
-        return Acts.Walk.near(at, 2.5, false).anyhow();
+        if (p != null && Life.on() && !Life.active()) { // called back
+            Companion.log(Life.end());
+        }
+        BlockPos at;
+        try {
+            at = p != null ? p.blockPosition() : place(to.replaceAll("[^A-Za-z0-9_ .,-]", ""));
+        } catch (Unknown e) {
+            String there = Settings.world.places().entrySet().stream().filter(x -> Things.clean(x.getKey()).equals(Things.clean(to)) || Things.clean(to).equals("home") && x.getKey().equals(Multa.cur.is.home))
+                    .map(x -> x.getValue().dimension).findFirst().orElse(null);
+            if (there != null) {
+                return then(Portals.travel(there), () -> goTo(to));
+            }
+            Job way = Spots.way(to);
+            if (way == null) {
+                throw e;
+            }
+            return way;
+        }
+        BlockPos there = at;
+        return then(Trail.travel(at, 2.5, false), () -> {
+            if (p != null || Math.abs(Works.here().getY() - there.getY()) < 2) {
+                return new Job.Script() {
+                    @Override
+                    Job next() {
+                        return done("ok: at " + Things.at(there));
+                    }
+                };
+            }
+            Acts.Walk rest = Acts.Walk.near(there, 1.5, false); // near enough, but above or below it, in the shaft for example
+            rest.patience = 1;
+            return then(rest.anyhow(), () -> new Job.Script() {
+                @Override
+                Job next() {
+                    return done("ok: at " + Things.at(there));
+                }
+            });
+        });
     }
 
     private static String chests(BlockPos p, int r) {
@@ -1445,8 +2131,8 @@ final class Tools {
 
     private static Job chest(JsonObject a, boolean take) {
         BlockPos c = Chests.one(pos(a));
-        if (!Chests.isChest(Route.state(Acts.level(), c))) {
-            return now(Job.FAILED + "there is no chest at " + Things.at(c));
+        if (!Chests.isChest(c) && !Chests.holds(Route.state(Acts.level(), c))) {
+            return now(Job.FAILED + "there is nothing at " + Things.at(c) + " that holds items");
         }
         Predicate<ItemStack> what = Things.items(text(a, "item", ""));
         int count = number(a, "count", 99999, 1, 99999);
@@ -1541,7 +2227,7 @@ final class Tools {
                 been.remove(null);
                 String where = String.join(", ", been.stream().map(Things::at).toList());
                 return moved.isEmpty()
-                        ? fail(take ? "no known chest within 48 blocks holds that; look with chests" : "nothing was moved; your bag has none of it or no chest has room" + (full.isEmpty() ? "" : " (" + full + ")"))
+                        ? fail(take ? "no known chest within 48 blocks holds that" + Chests.unopened() : "nothing was moved; your bag has none of it or no chest has room" + (full.isEmpty() ? "" : " (" + full + ")"))
                         : done("ok: " + (take ? "took " : "put away ") + Things.list(moved) + " (chests: " + where + ")"
                                 + (take && Acts.freeSlots() == 0 ? "; your bag is full" : ""));
             }

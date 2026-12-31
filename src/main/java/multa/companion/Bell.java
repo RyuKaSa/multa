@@ -35,6 +35,7 @@ final class Bell {
         if (!Settings.now.bell) {
             Talk.tell(p, "The bell is switched off here." + (Settings.now.command ? " Use /multa spawn" : ""));
         } else if (p.isShiftKeyDown()) {
+            m = m != null && m.body == null ? Multa.owned(p.getUUID()).stream().filter(x -> x.body != null).findFirst().orElse(m) : m;
             if (m == null || m.body == null) {
                 Talk.tell(p, "Your multa is not in the world.");
             } else {
@@ -44,12 +45,13 @@ final class Bell {
         } else if (m == null || m.body == null) {
             Talk.spawn(p);
         } else {
-            m.with(() -> {
-                if (m.brain.busy()) {
-                    Talk.tell(p, m.name() + " is busy (" + m.brain.doing() + "). Write \"multa stop\" first.");
+            Multa it = m;
+            it.with(() -> {
+                if (it.brain.busy()) {
+                    Talk.tell(p, it.name() + " is busy (" + it.brain.doing() + "). Write \"multa stop\" first.");
                 } else {
-                    m.brain.direct(Tools.goTo(p.getGameProfile().name()));
-                    Talk.tell(p, m.name() + " is coming.");
+                    it.brain.direct(Tools.goTo(p.getGameProfile().name()));
+                    Talk.tell(p, it.name() + " is coming.");
                 }
             });
         }

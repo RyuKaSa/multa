@@ -97,6 +97,10 @@ final class Acts {
         if (!shape.isEmpty()) {
             points.add(shape.bounds().getCenter().add(p.getX(), p.getY(), p.getZ()));
         }
+        Direction part = Net.side(p); // on a cable only the terminal itself opens
+        if (part != null) {
+            points = List.of(middle.add(part.getStepX() * 0.45, part.getStepY() * 0.45, part.getStepZ() * 0.45));
+        }
         for (Vec3 v : points) {
             BlockHitResult hit = level().clip(new ClipContext(
                     eye,
@@ -104,7 +108,7 @@ final class Acts {
                     ClipContext.Block.OUTLINE,
                     ClipContext.Fluid.NONE,
                     me()));
-            if (hit.getType() == HitResult.Type.BLOCK && hit.getBlockPos().equals(p)) {
+            if (hit.getType() == HitResult.Type.BLOCK && hit.getBlockPos().equals(p) && (part == null || hit.getLocation().distanceTo(v) < 0.2)) {
                 return hit;
             }
         }
@@ -183,6 +187,20 @@ final class Acts {
                 best = i;
             }
         }
+        if (Multa.cur.thrift && best >= 0 && me().getInventory().getItem(best).isDamageableItem()) {
+            int uses = me().getInventory().getItem(best).getMaxDamage();
+            for (int i = 0; i < 36; i++) { // plain rock goes with the simplest pickaxe that is still quick enough
+                ItemStack t = me().getInventory().getItem(i);
+                if (t.isDamageableItem()
+                        && t.getMaxDamage() < uses
+                        && t.getMaxDamage() - t.getDamageValue() >= 3
+                        && t.getDestroySpeed(s) >= 4
+                        && (!s.requiresCorrectToolForDrops() || t.isCorrectToolForDrops(s))) {
+                    uses = t.getMaxDamage();
+                    best = i;
+                }
+            }
+        }
         if (best >= 0) {
             hold(best);
         } else if (me().getMainHandItem().isDamageableItem()) {
@@ -234,15 +252,25 @@ final class Acts {
 
     /** What it builds steps and bridges from. */
     private static final java.util.regex.Pattern RUBBLE = java.util.regex.Pattern.compile(
-            "dirt|coarse_dirt|cobblestone|cobbled_deepslate|stone|deepslate|andesite|diorite|granite|tuff|netherrack|blackstone|basalt|end_stone");
+            "dirt|coarse_dirt|cobblestone|cobbled_deepslate|stone|deepslate|andesite|diorite|granite|tuff|netherrack|blackstone|basalt|end_stone|sulfur|cinnabar");
 
     static boolean rubble(ItemStack s) {
-        return !s.isEmpty() && RUBBLE.matcher(Things.id(s)).matches();
+        Builder.Site site = Builder.site();
+        return !s.isEmpty() && RUBBLE.matcher(Things.id(s)).matches() && (site == null || site.away
+                || !site.materials.contains(Things.id(s)) && canHarvest(net.minecraft.world.level.block.Block.byItem(s.getItem()).defaultBlockState())); // scaffolding has to come down again
+    }
+
+    /** One of the blocks it uses for that, whatever it can do with it now. */
+    static boolean filler(BlockState s) {
+        return RUBBLE.matcher(Things.id(s)).matches();
     }
 
     // ---- walking
 
     /** Walks until the goal holds. With digs it also makes its way through ground that the rules allow. */
+    /** For tests: every plan of a walk and every block goes into the log. */
+    static final boolean TRACE = Boolean.getBoolean("multa.trace");
+
     static final class Walk implements Job {
         private final Predicate<BlockPos> goal;
         private final ToDoubleFunction<BlockPos> left;
@@ -251,6 +279,12 @@ final class Acts {
         private Route route;
         private List<BlockPos> path;
         private int at, still, plans, fruitless;
+        private BlockPos stuck;
+        private boolean hardly;
+        /** For how long it has been trying the same step; jumping on the spot is no progress either. */
+        private int same, step = -1;
+
+        private final java.util.Set<Long> avoid = new java.util.HashSet<>();
         private double before = Double.MAX_VALUE;
         /** After how many plans without getting closer it gives up. */
         int patience = 4;
@@ -262,7 +296,6 @@ final class Acts {
         private int hard, lost;
         /** May it change the land when there is no other way? Not where a closed door means that nobody shall come in. */
         boolean adapts;
-        private BlockPos door;
         private Vec3 last = Vec3.ZERO;
 
         Walk(Predicate<BlockPos> goal, ToDoubleFunction<BlockPos> left, boolean digs, String to) {
@@ -281,7 +314,9 @@ final class Acts {
 
         static Walk near(BlockPos target, double distance, boolean digs) {
             double d = distance * distance;
-            return new Walk(p -> p.distSqr(target) <= d, p -> flat(p, target), digs, Things.at(target));
+            Walk w = new Walk(p -> p.distSqr(target) <= d, p -> flat(p, target) * (digs ? 3 : 1), digs, Things.at(target));
+            w.aimed = target.immutable();
+            return w;
         }
 
         /** To a creature: near it and with nothing in between, so not to the other side of its wall. */
@@ -308,14 +343,60 @@ final class Acts {
             return Math.max(x, z) + 0.42 * Math.min(x, z) + 0.6 * Math.abs(p.getY() - q.getY());
         }
 
+        /** With scaffolding from the start: it is known already that there is no way on foot. */
+        private boolean builds;
+
+        Walk builds() {
+            builds = adapts = true;
+            return this;
+        }
+
         /** In the middle of digging or building its way; then a new plan for every step of the player would never get anywhere. */
         boolean busy() {
             return escaping && path != null;
         }
 
+        /** The place itself, if it is one. */
+        private BlockPos aimed;
+        /** Where it goes first to get around something, and how often it has tried that. */
+        private BlockPos side;
+        private int sides;
+
+        private void detour(BlockPos here) {
+            double a = Math.atan2(aimed.getZ() - here.getZ(), aimed.getX() - here.getX()) + new double[] {1.6, -1.6, 0.8, -0.8, 0, 3.1, 2.3, -2.3}[sides % 8];
+            int far = 14 + 7 * (sides / 2);
+            side = here.offset((int) Math.round(Math.cos(a) * far), 0, (int) Math.round(Math.sin(a) * far));
+            sides++;
+            fruitless = 0;
+            before = Double.MAX_VALUE;
+            if (TRACE) {
+                Companion.log("goes around by " + Things.at(side));
+            }
+        }
+
+        /** Through rock every block up costs as much as a stair to dig; a guess that ignores this looks everywhere but upwards. */
+        private double through(BlockPos p) {
+            double x = Math.abs(p.getX() - aimed.getX()), z = Math.abs(p.getZ() - aimed.getZ());
+            return (aimed.getY() > p.getY() + 5 ? 1.5 : 7) * (Math.max(x, z) + 0.42 * Math.min(x, z)) + 20 * Math.max(0, aimed.getY() - p.getY()) + 5 * Math.max(0, p.getY() - aimed.getY());
+        }
+
         private Route plan(BlockPos here) {
-            Route r = new Route(level(), here, goal, left, digs || escaping, escaping);
-            r.blocks = escaping ? have(Acts::rubble) : 0;
+            // digging costs far more than walking: only a bold guess of what is left gets through many blocks of ground
+            if (side != null) { // around what blocks the straight way, a lake overhead for example
+                BlockPos s = side;
+                Route r = new Route(level(), here, p -> Math.hypot(p.getX() - s.getX(), p.getZ() - s.getZ()) <= 3, p -> 7 * Math.hypot(p.getX() - s.getX(), p.getZ() - s.getZ()) + 4 * Math.abs(p.getY() - s.getY()), true, true);
+                r.blocks = have(Acts::rubble);
+                r.leap = 3;
+                r.avoid = avoid;
+                flooded = r.flooded = me().isInWater();
+                return r;
+            }
+            Route r = new Route(level(), here, goal, escaping && aimed != null && aimed.getY() > here.getY() + 5 ? this::through : escaping && !digs ? p -> left.applyAsDouble(p) * 6 : left, digs || escaping, escaping);
+            r.blocks = escaping ? have(Acts::rubble) : -1;
+            r.leap = escaping ? Math.max(3, Math.min(12, 3 + (int) me().getHealth() - 12)) : 3; // each block more costs half a heart; six hearts stay
+            r.avoid = avoid;
+            r.wary = Multa.cur.thrift && digs;
+            flooded = r.flooded = isAir || escaping && me().isInWater();
             return r;
         }
 
@@ -342,7 +423,37 @@ final class Acts {
 
         private BlockPos feet() {
             BlockPos p = me().blockPosition();
-            return me().onGround() && me().getY() - p.getY() > 0.6 ? p.above() : p;
+            p = me().onGround() && me().getY() - p.getY() > 0.6 ? p.above() : p;
+            if (me().onGround() && !me().isInWater() && level().getBlockState(p.below()).getCollisionShape(level(), p.below()).isEmpty() && level().getBlockState(p).getCollisionShape(level(), p).isEmpty()) {
+                BlockPos holds = null; // over the edge of a drop only the block beside it carries it: that is where it stands
+                for (int x = -1; x <= 1; x++) {
+                    for (int z = -1; z <= 1; z++) {
+                        BlockPos q = p.offset(x, 0, z);
+                        double dx = Math.abs(q.getX() + 0.5 - me().getX()), dz = Math.abs(q.getZ() + 0.5 - me().getZ());
+                        if (dx < 0.82 && dz < 0.82 && Route.stands(level(), q) && Route.free(level(), q, true) && Route.free(level(), q.above(), false)
+                                && (holds == null || q.distToCenterSqr(me().position()) < holds.distToCenterSqr(me().position()))) {
+                            holds = q;
+                        }
+                    }
+                }
+                return holds == null ? p : holds;
+            }
+            return p;
+        }
+
+        private static boolean digsUp(BlockPos p) {
+            return level().dimensionType().hasSkyLight() && p.getY() < level().getHeight(net.minecraft.world.level.levelgen.Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, p.getX(), p.getZ()) - 4;
+        }
+
+        /** Only for the way to the next breath: water may stand beside what it digs. */
+        private boolean isAir, flooded;
+
+        private static Walk breath(Predicate<BlockPos> goal, boolean digs) {
+            Walk w = new Walk(goal, p -> 0, digs, "air");
+            w.isAir = true;
+            w.adapts = false;
+            w.patience = digs ? 2 : 0;
+            return w;
         }
 
         @Override
@@ -354,10 +465,9 @@ final class Acts {
                 }
                 dig = null;
                 if (!Job.ok(r)) {
-                    path = null;
+                    path = drop(1);
                 }
             }
-            closeDoor(false);
             BlockPos here = feet();
             if (path == null) {
                 if (!me().onGround() && !me().isInWater() && !me().onClimbable() && still++ < 40) {
@@ -366,13 +476,15 @@ final class Acts {
                 }
                 if (route == null) {
                     if (goal.test(here)) {
-                        closeDoor(true);
                         return end("ok: at " + to);
                     }
                     double now = left.applyAsDouble(here);
                     fruitless = now < before - 1.5 ? 0 : fruitless + 1;
                     before = Math.min(before, now);
-                    if (fruitless > patience || plans++ > 60) {
+                    if (fruitless > 1 && escaping && side == null && aimed != null && sides < 8 && patience >= 4 && aimed.getY() > here.getY() + 3) {
+                        detour(here);
+                    }
+                    if (fruitless > patience || plans++ > 60 + 6 * sides) {
                         return end(FAILED + "no way to " + to + (adapts ? ", not even by digging or with blocks from the bag" : " on foot") + "; stopped at "
                                 + Things.at(here));
                     }
@@ -380,7 +492,7 @@ final class Acts {
                     if (fruitless == 0) {
                         lost = 0;
                     }
-                    escaping = adapts && patience >= 4 && (lost >= 2 || hard >= 4);
+                    escaping = builds || adapts && patience >= 4 && (lost >= 2 || hard >= 4);
                     route = plan(here);
                     route.most = patience < 4 ? 2500 : Route.MOST;
                 }
@@ -389,7 +501,9 @@ final class Acts {
                 }
                 if (!route.complete && !escaping && adapts && patience >= 4) {
                     lost++;
-                    if (route.enclosed) { // shut in, for example in a pit it dug itself
+                    BlockPos last = route.path.isEmpty() ? here : route.path.getLast();
+                    boolean deeper = aimed != null && digsUp(here) && aimed.getY() > here.getY() + 3 && last.getY() < here.getY() + 3 && digsUp(last); // a cave that leads on, but not up
+                    if (route.enclosed || deeper) { // shut in, for example in a pit it dug itself
                         escaping = true;
                         route = plan(here);
                         return null;
@@ -398,39 +512,93 @@ final class Acts {
                 hard += escaping ? 1 : 0;
                 path = route.path;
                 boolean complete = route.complete;
+                if (side != null) { // once there, or as near as it gets, it looks up again
+                    side = null;
+                    before = Double.MAX_VALUE;
+                    complete = false;
+                    if (path.size() < 2) {
+                        path = drop(2);
+                        route = null;
+                        return null;
+                    }
+                }
+                if (TRACE) {
+                    Companion.log("plan to " + to + " " + (escaping ? "hard" : "on foot") + (complete ? "" : ", not to the end") + (route.enclosed ? ", shut in" : "") + ", looked at " + route.looked + ": " + Tools.cut(String.join(" > ", path.stream().map(Things::at).toList()), 900) + " | fruitless " + fruitless + " lost " + lost + " hard " + hard);
+                }
                 route = null;
                 at = 1;
                 still = 0;
                 if (path.size() < 2) {
-                    path = null;
+                    path = drop(3);
+                    if (!complete && !goal.test(here)) { // the same search from the same place would find the same nothing
+                        if (!escaping && adapts && patience >= 4) {
+                            lost = Math.max(lost, 2); // not on foot, then: by digging
+                        } else if (here.equals(stuck) && hardly == escaping) {
+                            fruitless = Math.max(fruitless, patience);
+                        }
+                        stuck = here;
+                        hardly = escaping;
+                    }
                     return goal.test(here) || complete ? end("ok: at " + to) : null;
+                }
+                BlockPos over = me().blockPosition();
+                if (me().onGround() && over.getY() == here.getY() && !over.equals(here)) { // from the edge back onto the block first
+                    path = new java.util.ArrayList<>(path);
+                    path.addFirst(over);
                 }
                 if (!complete && path.size() > 40) { // the rest is planned again from closer
                     path = path.subList(0, path.size() - 8);
                 }
             }
             if (at >= path.size()) {
-                path = null;
+                path = drop(4);
                 still = 0;
                 return null;
             }
+            if (!path.get(at - 1).closerThan(here, 4) && !path.get(at).closerThan(here, 4)) { // something else has moved it meanwhile
+                path = drop(5);
+                return null;
+            }
             BlockPos next = path.get(at);
+            same = at == step ? same + 1 : 0;
+            step = at;
+            if (same > 100) {
+                Companion.log("a step does not work: from " + Things.at(path.get(at - 1)) + " to " + Things.at(next) + ", standing at "
+                        + String.format(java.util.Locale.ROOT, "%.2f %.2f %.2f", me().getX(), me().getY(), me().getZ()) + "; there: "
+                        + Things.id(level().getBlockState(next.below())) + ", " + Things.id(level().getBlockState(next)) + ", " + Things.id(level().getBlockState(next.above()))
+                        + "; above me: " + Things.id(level().getBlockState(here.above(2))) + (me().isInWater() ? "; in water" : "") + (me().onGround() ? "; on ground" : ""));
+                avoid.add(next.asLong());
+                path = drop(6);
+                same = 0;
+                still();
+                return null;
+            }
+            if (me().isInWater() && !escaping && me().getFoodData().getFoodLevel() > 6 && lane() >= (swims ? 3 : 7)) {
+                swim();
+                return null;
+            }
+            swims = false;
             Vec3 aim = Vec3.atBottomCenterOf(next), me = me().position();
             double flat = Math.hypot(aim.x - me.x, aim.z - me.z), up = next.getY() - me.y;
             BlockPos from = path.get(at - 1);
+            if (!me().onClimbable() && !escaping && (me().isInWater() ? up > 2.2 : me().onGround() && up > 1.3)) { // slipped back down
+                path = drop(7);
+                return null;
+            }
             boolean pillar = escaping && next.equals(from.above()) && !Route.stands(level(), next);
-            if (!pillar && flat < 0.35 && up < 0.6 && up > -0.9 || flat < 0.35 && me().isInWater() && Math.abs(up) < 0.8) {
+            if (!pillar && flat < 0.35 && up < (me().onGround() || me().onClimbable() ? 0.6 : 0.05) && up > -0.9 || flat < 0.35 && me().isInWater() && Math.abs(up) < 0.8) {
                 at++;
                 still = 0;
                 return null;
             }
+            Multa.cur.doors.passes(from, next, at + 1 < path.size() ? path.get(at + 1) : next);
             for (BlockPos p : next.getY() > from.getY()
                     ? List.of(from.above(2), next.above(), next)
                     : List.of(next.above(Math.max(1, from.getY() - next.getY() + 1)), next.above(), next)) {
                 boolean feet = p.equals(next);
                 if (!Route.free(level(), p, feet)) {
-                    if (!digs && !escaping || !Route.mayDig(level(), p)) {
-                        path = null;
+                    if (!digs && !escaping || !Route.mayDig(level(), p, flooded)) {
+                        path = drop(8);
                         return null;
                     }
                     still();
@@ -446,7 +614,11 @@ final class Acts {
             still = me.distanceToSqr(last) < 0.0009 ? still + 1 : Math.max(0, still - 1);
             last = me;
             if (still > 25) {
-                path = null;
+                if (next.equals(against)) { // twice in vain: a current it cannot swim against, or something nobody can stand on
+                    avoid.add(next.asLong());
+                }
+                against = next;
+                path = drop(9);
                 still = 0;
                 return null;
             }
@@ -466,20 +638,98 @@ final class Acts {
                 }
                 return null;
             }
-            me().setShiftKeyDown(false);
+            // with rock over the next step the head would hit it: down first, and pushing against it would only throw it up again
+            boolean roof = !me().onGround() && !Route.free(level(), next.above(2), false), under = roof && up < (me().isInWater() ? -0.205 : -0.15); // in water it floats against the ceiling, and just fits through
+            boolean dives = me().isInWater() && (up < -0.5 || under);
+            // beside a deep hole a player crouches: then the game itself does not let one walk over the edge
+            boolean edge = me().onGround() && !me().isInWater() && (cliff(here) || cliff(next)), down = next.getY() < Math.floor(me.y + 0.1);
+            me().setShiftKeyDown(dives || edge && !down); // diving is the same key
+            if (dives) {
+                me().setDeltaMovement(me().getDeltaMovement().add(0, -0.04, 0)); // the game does this on the computer of the player
+            }
             turn((float) (Mth.atan2(aim.z - me.z, aim.x - me.x) * Mth.RAD_TO_DEG) - 90, up > 0.5 ? -15 : 5);
-            me().zza = flat < 0.15 ? 0 : 1;
+            me().zza = flat < 0.15 || under ? 0 : edge && down ? 0.4F : 1;
             boolean straight = at + 2 < path.size()
                     && path.get(at + 2).getY() == next.getY()
                     && path.get(at + 1).getY() == next.getY();
-            me().setSprinting(straight && me().getFoodData().getFoodLevel() > 6 && !me().isInWater());
+            me().setSprinting(straight && !edge && me().getFoodData().getFoodLevel() > 6 && !me().isInWater());
             boolean low =
-                    level().getBlockState(next).getCollisionShape(level(), next).isEmpty();
+                    level().getBlockState(next).getCollisionShape(level(), next).isEmpty() || Route.opens(level().getBlockState(next)); // a door one step up is jumped into
             me().setJumping(
                             me().isInWater()
-                                    ? up > -0.3
+                                    ? up > (roof ? 0.05 : -0.3)
                                     : up > 0.55 && flat < 1.3 && (low || up > 1) || me().onClimbable() && up > 0.1);
             return null;
+        }
+
+        private boolean swims;
+        private BlockPos against;
+
+        /** So many steps ahead are open water of one height, deep enough to swim like a fish. */
+        private int lane() {
+            int n = 0;
+            for (int i = at; i < path.size() && n < 12; i++, n++) {
+                BlockPos p = path.get(i);
+                if (p.getY() != path.get(at).getY() || !Route.wet(level(), p) || !Route.wet(level(), p.below()) || !Route.free(level(), p.above(), false)) {
+                    break;
+                }
+            }
+            return n;
+        }
+
+        /** As players do on a long way: under for a moment, then flat along the surface, three times as fast and with the head in the air. */
+        private void swim() {
+            Vec3 me = me().position();
+            while (at < path.size() - 1 && Math.hypot(path.get(at).getX() + 0.5 - me.x, path.get(at).getZ() + 0.5 - me.z) < 1.5 && lane() > 1) {
+                at++;
+                still = same = 0;
+            }
+            BlockPos to = path.get(Math.min(at + Math.min(2, lane() - 1), path.size() - 1));
+            still = me.distanceToSqr(last) < 0.0009 ? still + 1 : 0;
+            last = me;
+            if (still > 25) {
+                path = drop(10);
+                still = 0;
+                swims = false;
+                return;
+            }
+            boolean in = me().isSwimming();
+            swims = true;
+            double high = me.y - (to.getY() + 0.42); // where the eyes are just out of the water
+            me().setShiftKeyDown(false);
+            me().setSprinting(true);
+            me().setJumping(false);
+            if (!in) { // it begins only with the head under water
+                me().setDeltaMovement(me().getDeltaMovement().add(0, -0.04, 0));
+            }
+            turn((float) (Mth.atan2(to.getZ() + 0.5 - me.z, to.getX() + 0.5 - me.x) * Mth.RAD_TO_DEG) - 90, in ? (float) Math.clamp(high * 60, -40, 25) : 30);
+            me().zza = 1;
+        }
+
+        /** The path is over; the number says where in tick(), for the trace. */
+        private List<BlockPos> drop(int why) {
+            if (TRACE && path != null && at < path.size()) {
+                Companion.log("drops its path (" + why + ") at " + Things.at(me().blockPosition()) + " before " + Things.at(path.get(Math.min(at, path.size() - 1))) + (me().isInWater() ? " in water" : "") + (me().onGround() ? " on ground" : ""));
+            }
+            return null;
+        }
+
+        /** Is there a fall of more than four blocks right beside this place? */
+        private static boolean cliff(BlockPos p) {
+            for (int x = -1; x <= 1; x++) {
+                for (int z = -1; z <= 1; z++) {
+                    boolean ground = false;
+                    for (int y = 0; y >= -5 && !ground; y--) {
+                        BlockPos q = p.offset(x, y, z);
+                        BlockState s = level().getBlockState(q);
+                        ground = !s.getCollisionShape(level(), q).isEmpty() || !s.getFluidState().isEmpty();
+                    }
+                    if (!ground) {
+                        return true;
+                    }
+                }
+            }
+            return false;
         }
 
         private void openDoor(BlockPos p, boolean feet) {
@@ -487,33 +737,8 @@ final class Acts {
             if (Route.flap(s, feet)
                     || (s.getBlock() instanceof DoorBlock || s.getBlock() instanceof FenceGateBlock)
                             && !s.getValue(BlockStateProperties.OPEN)) {
-                closeDoor(true);
-                use(p);
-                door = p.immutable();
+                Multa.cur.doors.open(p);
             }
-        }
-
-        private void closeDoor(boolean now) {
-            if (door != null && (now || me().position().distanceToSqr(Vec3.atCenterOf(door)) > 3)) {
-                BlockState s = level().getBlockState(door);
-                if (s.hasProperty(BlockStateProperties.OPEN)
-                        && s.getValue(BlockStateProperties.OPEN)
-                        && me().isWithinBlockInteractionRange(door, 1)
-                        && level().getEntities(null, new AABB(door)).isEmpty()) {
-                    use(door);
-                }
-                door = null;
-            }
-        }
-
-        private static void use(BlockPos p) {
-            me().gameMode
-                    .useItemOn(
-                            me(),
-                            level(),
-                            ItemStack.EMPTY,
-                            InteractionHand.MAIN_HAND,
-                            new BlockHitResult(Vec3.atCenterOf(p), Direction.UP, p, false));
         }
 
         @Override
@@ -521,7 +746,6 @@ final class Acts {
             if (dig != null) {
                 dig.cancel();
             }
-            closeDoor(true);
             still();
         }
 
@@ -571,18 +795,31 @@ final class Acts {
 
     /** To a place from where the block can be seen and touched. */
     static Job reach(BlockPos target, boolean digs) {
+        boolean was = !level().getBlockState(target).isAir();
         return new Job.Script() {
             private int tries;
 
+            /** Somebody else was quicker: then no place shows it any more, and there is nothing to look for. */
+            private boolean gone() {
+                return was && level().hasChunkAt(target) && level().getBlockState(target).isAir();
+            }
+
             @Override
             Job next() {
+                if (gone()) {
+                    still();
+                    return done("ok");
+                }
                 if (sight(target) != null
                         || level().getBlockState(target).isAir() && me().isWithinBlockInteractionRange(target, 0)) {
                     still();
                     return done("ok");
                 }
+                if (tries == 2 && !Job.ok(last)) { // not even within two blocks: closer it will not get either
+                    tries++;
+                }
                 return switch (tries++) {
-                    case 0 -> new Walk(p -> visible(target, p), p -> Walk.flat(p, target), digs, Things.at(target));
+                    case 0 -> new Walk(p -> gone() || visible(target, p), p -> Walk.flat(p, target), digs, Things.at(target));
                     case 1 -> Walk.near(target, 2.3, digs);
                     case 2 -> Walk.near(target, 1.5, digs);
                     default ->
@@ -598,6 +835,161 @@ final class Acts {
     // ---- blocks
 
     /** Breaks one block that is within reach, at the speed of a player with that tool. */
+    /** One step out of the lava, straight to the nearest place without it; there is no time for a plan. False if there is none. */
+    static boolean fromLava() {
+        BlockPos at = me().blockPosition(), best = null;
+        double least = Double.MAX_VALUE;
+        for (BlockPos p : BlockPos.betweenClosed(at.offset(-6, -2, -6), at.offset(6, 2, 6))) {
+            double d = me().position().distanceToSqr(Vec3.atBottomCenterOf(p)) + (p.getY() > at.getY() + 1 ? 30 : 0);
+            if (d < least + 12 && Route.free(level(), p, true) && Route.free(level(), p.above(), false) && Route.stands(level(), p)) {
+                d += Route.lava(level(), p) ? 12 : 0; // the next one is better if it is not much farther
+                if (d < least) {
+                    least = d;
+                    best = p.immutable();
+                }
+            }
+        }
+        if (best == null) {
+            return false;
+        }
+        Vec3 to = Vec3.atBottomCenterOf(best), me = me().position();
+        double flat = Math.hypot(to.x - me.x, to.z - me.z);
+        me().setShiftKeyDown(false);
+        turn((float) (Mth.atan2(to.z - me.z, to.x - me.x) * Mth.RAD_TO_DEG) - 90, 180);
+        me().zza = flat < 0.15 ? 0 : 1;
+        me().setSprinting(!me().isInLava());
+        me().setJumping(me().isInLava() || me().onGround() && to.y - me.y > 0.55 && flat < 1.4);
+        return true;
+    }
+
+    /** Under water: to air nearby; if there is none, it opens the ceiling, because water does not rise into the hole. */
+    static final class Breathe implements Job {
+        private Walk way = Walk.breath(p -> open(p.above()), false);
+        private Dig dig;
+        private BlockPos hole;
+        private int up;
+
+        private static boolean open(BlockPos p) {
+            return Route.free(level(), p, false) && !Route.wet(level(), p);
+        }
+
+        /** Rock over water that would become a pocket of air. */
+        private static boolean pocket(BlockPos p) {
+            if (Route.free(level(), p, false) || !Route.mayDig(level(), p, true) || !Route.wet(level(), p.below())) {
+                return false;
+            }
+            for (Direction d : Direction.values()) {
+                if (d != Direction.DOWN && !level().getFluidState(p.relative(d)).isEmpty()) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static BlockPos ceiling(BlockPos p) {
+            for (int i = 1; i <= 4; i++) {
+                BlockPos q = p.above(i);
+                if (pocket(q)) {
+                    return q;
+                }
+                if (!Route.wet(level(), q)) {
+                    return null;
+                }
+            }
+            return null;
+        }
+
+        @Override
+        public String tick() {
+            if (dig != null) { // it sinks meanwhile: with the feet on the ground digging is five times as fast
+                me().setJumping(false);
+                me().zza = 0;
+                if (!me().onGround()) {
+                    me().setDeltaMovement(me().getDeltaMovement().add(0, -0.04, 0));
+                }
+                String r = dig.tick();
+                if (r == null) {
+                    return null;
+                }
+                dig = null;
+                if (!Job.ok(r)) {
+                    return r;
+                }
+            }
+            if (hole == null && dig == null) { // straight up, if there is nothing but water over it
+                BlockPos p = me().blockPosition().above();
+                int n = 0;
+                while (n < 40 && Route.wet(level(), p) && Route.free(level(), p, false)) {
+                    p = p.above();
+                    n++;
+                }
+                if (n > 1 && open(p)) {
+                    Vec3 mid = Vec3.atBottomCenterOf(p), me = me().position();
+                    double flat = Math.hypot(mid.x - me.x, mid.z - me.z);
+                    turn((float) (Mth.atan2(mid.z - me.z, mid.x - me.x) * Mth.RAD_TO_DEG) - 90, -60);
+                    me().zza = flat < 0.2 ? 0 : 0.3F;
+                    me().setShiftKeyDown(false);
+                    me().setJumping(true);
+                    return null;
+                }
+            }
+            if (hole != null) {
+                Vec3 to = Vec3.atBottomCenterOf(hole), me = me().position();
+                double flat = Math.hypot(to.x - me.x, to.z - me.z);
+                turn((float) (Mth.atan2(to.z - me.z, to.x - me.x) * Mth.RAD_TO_DEG) - 90, -30);
+                me().zza = flat < 0.15 ? 0 : flat < 0.6 ? 0.4F : 1;
+                me().setJumping(true);
+                return !me().isUnderWater() ? "ok" : up++ > 100 ? FAILED + "did not get up" : null;
+            }
+            String r = way.tick();
+            if (r == null) {
+                return null;
+            }
+            if (Job.ok(r) && way.digs) {
+                hole = ceiling(me().blockPosition());
+                if (hole == null) {
+                    return FAILED + "no ceiling to open";
+                }
+                still();
+                dig = new Dig(hole, true);
+                dig.bare = true;
+                return null;
+            }
+            if (!Job.ok(r) && !way.digs) {
+                way = Walk.breath(p -> open(p.above()) || ceiling(p) != null, true);
+                return null;
+            }
+            return r;
+        }
+
+        @Override
+        public void cancel() {
+            if (dig != null) {
+                dig.cancel();
+            }
+            way.cancel();
+        }
+
+        @Override
+        public String progress() {
+            return "getting air";
+        }
+    }
+
+    /** Would one fall far, or into lava, if this block were gone? */
+    static boolean abyss(BlockPos p) {
+        for (int y = 1; y <= 4; y++) {
+            BlockState s = level().getBlockState(p.below(y));
+            if (!s.getFluidState().isEmpty()) {
+                return s.getFluidState().is(net.minecraft.tags.FluidTags.LAVA);
+            }
+            if (!s.getCollisionShape(level(), p.below(y)).isEmpty()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     static final class Dig implements Job {
         private final BlockPos pos;
         private final boolean through;
@@ -620,9 +1012,15 @@ final class Acts {
                 return "ok";
             }
             if (state == null || now.getBlock() != state.getBlock()) {
+                if (Route.hush() && !bare && !Multa.cur.thrift) {
+                    return FAILED + "this is the deep dark: a warden hears digging and building, so I leave everything here alone";
+                }
                 String no = Guard.refuses(level(), pos);
                 if (no != null) {
                     return FAILED + "the " + Things.id(now) + " at " + Things.at(pos) + " must stay: " + no;
+                }
+                if (pos.equals(Works.here().below()) && me().onGround() && abyss(pos)) {
+                    return FAILED + "I stand on this block and there is a deep drop or lava under it";
                 }
                 if (now.getDestroySpeed(level(), pos) < 0) {
                     return FAILED + "this block cannot be broken";
@@ -639,6 +1037,9 @@ final class Acts {
                 return FAILED + "the block is out of reach";
             }
             face(Vec3.atCenterOf(pos));
+            if (me().isInWater() && !me().onGround() && pos.getY() < me().getBlockY() && me().getDeltaMovement().y > -0.2) { // floating, it takes five times as long: down to the bottom first, as with the sneak key
+                me().setDeltaMovement(me().getDeltaMovement().add(0, -0.04, 0));
+            }
             long time = level().getGameTime();
             if (time < Multa.cur.armFree && Multa.cur.armFree - time < 20) {
                 return null;
@@ -656,7 +1057,14 @@ final class Acts {
             // the game makes a player wait five ticks after a block and start anew; soft things go one per tick
             Multa.cur.armFree = time + (atOnce ? 1 : 7);
             me().gameMode.destroyBlock(pos);
-            return level().getBlockState(pos) == now ? FAILED + "the block did not break" : "ok";
+            if (level().getBlockState(pos) == now) {
+                return FAILED + "the block did not break";
+            }
+            Multa.cur.dug++;
+            if (TRACE) {
+                Companion.log("dug " + Things.id(state) + " at " + Things.at(pos) + " with " + Things.id(me().getMainHandItem()) + ", tick " + time);
+            }
+            return "ok";
         }
 
         private void clean() {
@@ -671,6 +1079,9 @@ final class Acts {
 
     /** Puts one block from the bag at this position; something solid has to be next to it. */
     static String place(BlockPos pos, Predicate<ItemStack> what) {
+        if (Route.hush() && Multa.cur.brain.accompanies()) {
+            return Job.FAILED + "this is the deep dark: a warden hears digging and building, so I leave everything here alone";
+        }
         if (!level().getBlockState(pos).canBeReplaced()) {
             return Job.FAILED + "there is already " + Things.id(level().getBlockState(pos)) + " at " + Things.at(pos);
         }
@@ -725,6 +1136,12 @@ final class Acts {
             me().setShiftKeyDown(false);
             if (r.consumesAction()) {
                 swing();
+                Builder.Site site = Builder.site();
+                if (site != null && !site.away && !site.planned(pos)) {
+                    if (site.near(pos)) { // what it set far away on an errand is no scaffolding
+                        site.laid.add(pos.immutable());
+                    }
+                }
                 return "ok";
             }
         }
@@ -736,8 +1153,16 @@ final class Acts {
 
     /** Could somebody standing there set a block at this position? */
     static boolean placeable(BlockPos pos, BlockPos feet) {
+        return placeable(pos, feet, d -> true);
+    }
+
+    /** Only against certain sides: an upright log needs the block below it, a wall torch the wall behind it. */
+    static boolean placeable(BlockPos pos, BlockPos feet, Predicate<Direction> sides) {
         Vec3 eye = Vec3.atBottomCenterOf(feet).add(0, 1.62, 0);
         for (Direction d : Direction.values()) {
+            if (!sides.test(d)) {
+                continue;
+            }
             BlockPos on = pos.relative(d);
             BlockState s = level().getBlockState(on);
             if (s.canBeReplaced() || s.getShape(level(), on).isEmpty()) {
@@ -756,7 +1181,17 @@ final class Acts {
 
     /** Right-clicks a block with what is in the hand. */
     static String use(BlockPos pos) {
-        BlockHitResult hit = sight(pos);
+        return use(pos, sight(pos));
+    }
+
+    /** From above, as when one lights a fire on it. */
+    static String useTop(BlockPos pos) {
+        Vec3 top = Vec3.atCenterOf(pos).add(0, 0.5, 0), eye = me().getEyePosition();
+        BlockHitResult hit = level().clip(new ClipContext(eye, eye.add(top.subtract(eye).scale(1.02)), ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, me()));
+        return use(pos, me().isWithinBlockInteractionRange(pos, 0) && hit.getBlockPos().equals(pos) && hit.getDirection() == Direction.UP ? hit : null);
+    }
+
+    private static String use(BlockPos pos, BlockHitResult hit) {
         if (hit == null) {
             return Job.FAILED + "the block cannot be seen or reached from here";
         }
@@ -786,10 +1221,18 @@ final class Acts {
 
     /** Follows and hits one creature until it is gone. */
     static final class Fight implements Job {
-        private final LivingEntity target;
+        final LivingEntity target;
+        /** There is no way out, so it goes on however badly it is hurt. */
+        boolean desperate;
+        /** In its own mine it does not run after anybody: it hits what comes close and shuts the hole. */
+        boolean holds;
+
+        private int waits;
+
         private Walk walk;
         private BlockPos aimed;
-        private int time;
+        private int time, planned;
+        private boolean around;
 
         /** How long it still backs off from a creeper. */
         private int back;
@@ -853,9 +1296,121 @@ final class Acts {
             }
         }
 
-        /** One blow, as soon as the arm is ready again. */
+        /** What a blow from here in this direction would meet first: the target, another creature, or null for a block. */
+        private static Entity first(Entity target, Vec3 eye, Vec3 aim) {
+            Vec3 end = eye.add(aim.subtract(eye).scale(1.05));
+            BlockHitResult block = level().clip(
+                    new ClipContext(eye, end, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, me()));
+            double far = block.getType() == HitResult.Type.MISS
+                    ? Double.MAX_VALUE
+                    : block.getLocation().distanceToSqr(eye);
+            Entity out = null;
+            for (Entity e : level().getEntities(me(), new AABB(eye, end).inflate(1), x -> x.isPickable() && !x.isSpectator())) {
+                AABB box = e.getBoundingBox().inflate(e.getPickRadius());
+                double d = box.contains(eye)
+                        ? 0
+                        : box.clip(eye, end).map(p -> p.distanceToSqr(eye)).orElse(Double.MAX_VALUE);
+                if (d < far) {
+                    far = d;
+                    out = e;
+                }
+            }
+            return out;
+        }
+
+        /** Where to aim so that the blow meets this one and nothing in front of it, neither a player nor a plant; or null. */
+        static Vec3 aim(Entity target, Vec3 eye) {
+            AABB b = target.getBoundingBox();
+            Vec3 c = b.getCenter();
+            double w = b.getXsize() * 0.4, h = b.getYsize();
+            for (Vec3 p : List.of(
+                    c,
+                    c.add(0, h * 0.4, 0),
+                    c.add(0, -h * 0.4, 0),
+                    c.add(w, 0, 0),
+                    c.add(-w, 0, 0),
+                    c.add(0, 0, w),
+                    c.add(0, 0, -w))) {
+                if (first(target, eye, p) == target) {
+                    return p;
+                }
+            }
+            return null;
+        }
+
+        static boolean clear(Entity target) {
+            return me().isWithinEntityInteractionRange(target, 0) && aim(target, me().getEyePosition()) != null;
+        }
+
+        /** Something else is in the way: to a spot beside the target from where it can be hit. */
+        static Walk beside(Entity target) {
+            BlockPos at = target.blockPosition();
+            return new Walk(
+                    p -> p.distSqr(at) <= 6 && aim(target, Vec3.atBottomCenterOf(p).add(0, 1.62, 0)) != null,
+                    p -> Walk.flat(p, at),
+                    false,
+                    Things.at(at));
+        }
+
+        private static boolean melee(Entity e) {
+            return !Things.id(e).matches("creeper|skeleton|stray|bogged|parched|witch|pillager|blaze|ghast|breeze|shulker|guardian|elder_guardian|slime|magma_cube|phantom|vex");
+        }
+
+        /** Whoever can be hit first, when others stand before the one it is after: the nearest that the arm reaches. */
+        private LivingEntity foremost() {
+            if (Settings.now.level > 2 || clear(target) && gap(target) < 1.5) {
+                return target;
+            }
+            LivingEntity near = Works.hostile(4, e -> melee(e) && clear(e));
+            return near == null || clear(target) && gap(target) <= gap(near) + 0.3 ? target : near;
+        }
+
+        /** From body to body, seen from above. */
+        private static double gap(Entity e) {
+            return Math.max(0, Math.hypot(e.getX() - me().getX(), e.getZ() - me().getZ()) - e.getBbWidth() / 2);
+        }
+
+        /** Its arm is longer than theirs: a blow out of a run throws them back, and until the arm is ready it steps away from all of them. */
+        private void fence(LivingEntity foe) {
+            still();
+            face(aim(foe, me().getEyePosition()) instanceof Vec3 v ? v : foe.getEyePosition());
+            if (clear(foe)) {
+                if (me().getAttackStrengthScale(0.5F) >= 0.95F) {
+                    hit(foe);
+                } else {
+                    weapon();
+                }
+            }
+            Vec3 away = Vec3.ZERO;
+            double nearest = 9;
+            for (LivingEntity e : level().getEntitiesOfClass(LivingEntity.class, me().getBoundingBox().inflate(5, 2, 5), x -> x instanceof net.minecraft.world.entity.monster.Enemy && x.isAlive())) {
+                double g = gap(e);
+                nearest = Math.min(nearest, g);
+                Vec3 d = me().position().subtract(e.position()).multiply(1, 0, 1);
+                away = away.add(d.normalize().scale(1 / (0.3 + g)));
+            }
+            if (nearest > 2.1 || away.lengthSqr() < 1.0E-4) {
+                return;
+            }
+            for (float turn : new float[] {0, 0.6F, -0.6F, 1.2F, -1.2F, 1.7F, -1.7F}) {
+                Vec3 to = away.normalize().yRot(turn);
+                if (Multa.cur.safe(to) && level().noCollision(me(), me().getBoundingBox().move(to.scale(0.6)))) {
+                    float yaw = me().getYRot() * Mth.DEG_TO_RAD;
+                    Vec3 ahead = new Vec3(-Mth.sin(yaw), 0, Mth.cos(yaw)), left = new Vec3(ahead.z, 0, -ahead.x);
+                    me().zza = (float) to.dot(ahead);
+                    me().xxa = (float) to.dot(left);
+                    return;
+                }
+            }
+        }
+
+        /** One blow, as soon as the arm is ready again; none if it would meet something else. */
         static void hit(Entity target) {
-            face(target.getBoundingBox().getCenter());
+            Vec3 aim = aim(target, me().getEyePosition());
+            if (aim == null) {
+                return;
+            }
+            face(aim);
             ItemStack before = me().getMainHandItem();
             weapon();
             if (me().getMainHandItem() != before) { // a new weapon has to be raised first
@@ -863,7 +1418,15 @@ final class Acts {
                 return;
             }
             if (me().getAttackStrengthScale(0.5F) >= 0.95F) {
+                boolean near = level()
+                        .getEntities(me(), target.getBoundingBox().inflate(1, 0.25, 1), e -> e != target && e instanceof LivingEntity)
+                        .stream()
+                        .anyMatch(e -> Guard.spares(e) != null);
+                if (near || Settings.now.level < 3 && melee(target)) { // a sword sweeps around the target, but not out of a run: so nobody beside it is hurt
+                    me().setSprinting(true);
+                }
                 me().attack(target);
+                me().setSprinting(false);
                 swing();
                 me().resetAttackStrengthTicker();
             }
@@ -872,10 +1435,14 @@ final class Acts {
         @Override
         public String tick() {
             if (!target.isAlive() || target.level() != level()) {
+                if (target.level() == level()) {
+                    Multa.cur.loot.watch(target.getBoundingBox().inflate(1.5));
+                }
                 still();
                 return "ok";
             }
-            if (me().getHealth() <= Settings.now.weak) {
+            Multa.cur.fights = me().tickCount;
+            if (me().getHealth() <= Settings.now.weak && !desperate) {
                 still();
                 return FAILED + "badly hurt (health " + Math.round(me().getHealth())
                         + " of 20), so I stopped fighting; eat and rest first";
@@ -910,7 +1477,17 @@ final class Acts {
                     return null;
                 }
             }
-            if (me().isWithinEntityInteractionRange(target, 0) && sees(target)) {
+            LivingEntity first = foremost();
+            if (Settings.now.level < 3 && melee(first) && gap(first) < 2.9 && sees(first)
+                    && (clear(first) || !me().isWithinEntityInteractionRange(first, 0))) { // with somebody or a plant in between it goes round instead
+                if (walk != null) {
+                    walk.cancel();
+                    walk = null;
+                }
+                fence(first);
+                return null;
+            }
+            if (clear(target)) {
                 if (walk != null) {
                     walk.cancel();
                     walk = null;
@@ -920,9 +1497,20 @@ final class Acts {
                 back = target instanceof Creeper && Settings.now.level < 3 ? 60 : 0;
                 return null;
             }
-            if (walk == null || aimed.distSqr(target.blockPosition()) > 6) {
+            if (holds) {
+                still();
+                return ++waits > 30 ? FAILED + "it does not come closer" : null;
+            }
+            if (me().isWithinEntityInteractionRange(target, 0) && sees(target) && (walk == null || !around)) {
+                around = true; // near enough, but somebody or something is in between
+                aimed = target.blockPosition();
+                walk = beside(target);
+                planned = time;
+            } else if (walk == null || aimed.distSqr(target.blockPosition()) > 6 && time - planned >= 10) {
+                around = false;
                 aimed = target.blockPosition();
                 walk = Walk.near(aimed, 1.6, false);
+                planned = time;
             }
             String r = walk.tick();
             if (r != null) {
@@ -949,6 +1537,14 @@ final class Acts {
     }
 
     static Job gather(double radius, Predicate<ItemStack> which) {
+        return gather(radius, 6, which);
+    }
+
+    static Job gather(double radius, double height, Predicate<ItemStack> which) {
+        return collect(radius, height, e -> which.test(e.getItem()));
+    }
+
+    static Job collect(double radius, double height, Predicate<ItemEntity> which) {
         return new Job.Script() {
             private int tries;
             private final Map<Integer, Integer> tried = new HashMap<>();
@@ -958,16 +1554,21 @@ final class Acts {
                 ItemEntity item = level()
                         .getEntitiesOfClass(
                                 ItemEntity.class,
-                                me().getBoundingBox().inflate(radius, 6, radius),
+                                me().getBoundingBox().inflate(radius, height, radius),
                                 e -> e.isAlive()
                                         && tried.getOrDefault(e.getId(), 0) < 2
                                         && room(e.getItem())
-                                        && which.test(e.getItem()))
+                                        && which.test(e))
                         .stream()
                         .min(Comparator.comparingDouble(
                                 e -> e.distanceToSqr(me()) + 100 * tried.getOrDefault(e.getId(), 0)))
                         .orElse(null);
                 if (item == null || tries++ > 60) {
+                    tried.forEach((id, n) -> { // out of reach: not again and again
+                        if (n >= 2 && level().getEntity(id) instanceof ItemEntity e && e.isAlive()) {
+                            Multa.cur.loot.leave(e);
+                        }
+                    });
                     return done("ok");
                 }
                 if (me().getBoundingBox()
@@ -1005,6 +1606,9 @@ final class Acts {
             @Override
             Job next() {
                 if (step++ == 0) {
+                    if (Life.foreign(pos) && Chests.isChest(pos)) {
+                        return fail("the chest at " + Things.at(pos) + " is not mine; in my own life I leave it alone");
+                    }
                     return reach(pos, false);
                 }
                 if (!Job.ok(last)) {
@@ -1020,9 +1624,11 @@ final class Acts {
                     me().gameMode.useItemOn(me(), level(), ItemStack.EMPTY, InteractionHand.MAIN_HAND, hit);
                     return Job.pause(6);
                 }
-                return me().containerMenu == me().inventoryMenu
-                        ? fail("the container at " + Things.at(pos) + " did not open; something may be on top of it")
-                        : done("ok");
+                if (me().containerMenu == me().inventoryMenu) {
+                    return fail("the container at " + Things.at(pos) + " did not open; something may be on top of it");
+                }
+                Used.touch(pos);
+                return done("ok");
             }
         };
     }
@@ -1041,6 +1647,11 @@ final class Acts {
         return t;
     }
 
+    /** Counts as a click, for how long it takes. */
+    static void hand() {
+        clicks++;
+    }
+
     static void click(int slot, int button, ContainerInput how) {
         clicks++;
         me().containerMenu.clicked(slot, button, how, me());
@@ -1053,6 +1664,9 @@ final class Acts {
      */
     static int shift(Predicate<ItemStack> what, int n, boolean toBag) {
         AbstractContainerMenu menu = me().containerMenu;
+        if (Net.open() instanceof Net net) {
+            return toBag ? net.take(what, n) : net.put(what, n);
+        }
         int moved = 0;
         for (Slot s : List.copyOf(menu.slots)) {
             if (moved >= n) {

@@ -42,6 +42,20 @@ final class Game {
         p.drop(s, true, Prediction.PREDICTED);
     }
 
+    static SignText back(SignBlockEntity sign) {
+        return sign.getText(SignTextSlot.BACK);
+    }
+
+    /** As a player writes it: the game checks who may, and tells everybody. */
+    static void write(SignBlockEntity sign, Player who, boolean front, java.util.List<String> lines) {
+        java.util.List<net.minecraft.server.network.FilteredText> text = new java.util.ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            text.add(net.minecraft.server.network.FilteredText.passThrough(i < lines.size() ? lines.get(i) : ""));
+        }
+        sign.setAllowedPlayerEditor(who.getUUID());
+        sign.updateSignText(who, front ? SignTextSlot.FRONT : SignTextSlot.BACK, text);
+    }
+
     static SignText front(SignBlockEntity sign) {
         return sign.getText(SignTextSlot.FRONT);
     }
@@ -88,5 +102,10 @@ final class Game {
                 .filter(w -> w.toLowerCase(Locale.ROOT).startsWith(b.getRemainingLowerCase()))
                 .forEach(b::suggest);
         return b.buildFuture();
+    }
+
+    /** The biome there, also where nothing is loaded. */
+    static net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome> biome(net.minecraft.server.level.ServerLevel level, net.minecraft.core.BlockPos p) {
+        return level.getUncachedBiome(p.getX(), p.getY(), p.getZ());
     }
 }

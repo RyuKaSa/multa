@@ -54,14 +54,14 @@ final class Board {
                     || !Settings.now.board.contains(p.getGameProfile().name().toLowerCase(Locale.ROOT))) {
                 continue;
             }
-            List<String> old = SHOWN.get(p.getUUID()), lines = lines(Talk.mine(p));
+            List<String> old = SHOWN.get(p.getUUID()), lines = lines(p);
             if (old == null) {
                 p.connection.send(
                         new ClientboundSetObjectivePacket(OBJECTIVE, ClientboundSetObjectivePacket.METHOD_ADD));
                 p.connection.send(new ClientboundSetDisplayObjectivePacket(DisplaySlot.SIDEBAR, OBJECTIVE));
             }
             for (int i = 0; i < lines.size(); i++) {
-                if (old == null || !old.get(i).equals(lines.get(i))) {
+                if (old == null || old.size() != lines.size() || !old.get(i).equals(lines.get(i))) { // the number decides the order
                     p.connection.send(new ClientboundSetScorePacket(
                             "multa_line" + i,
                             "multa_board",
@@ -70,36 +70,109 @@ final class Board {
                             Optional.empty()));
                 }
             }
+            for (int i = lines.size(); old != null && i < old.size(); i++) {
+                p.connection.send(new net.minecraft.network.protocol.game.ClientboundResetScorePacket("multa_line" + i, "multa_board"));
+            }
             SHOWN.put(p.getUUID(), lines);
         }
     }
 
-    /** Always the same number of lines. */
-    private static List<String> lines(Multa m) {
+    /** Letters in a line; the game neither breaks lines nor makes the board narrower than its longest one. */
+    private static final int WIDE = 26;
+    /** More lines than this the game does not show. */
+    private static final int HIGH = 15;
+
+    /** Breaks a text at spaces; every line after the first is indented, and what does not fit into so many lines ends with dots. */
+    static List<String> wrap(String text, int most) {
+        List<String> out = new ArrayList<>();
+        String rest = text.trim().replaceAll("\\s+", " ");
+        while (!rest.isEmpty() && out.size() < most) {
+            String in = out.isEmpty() ? "" : " ";
+            int room = WIDE - in.length();
+            if (rest.length() <= room) {
+                out.add(in + rest);
+                return out;
+            }
+            if (out.size() == most - 1) {
+                out.add(in + rest.substring(0, room - 2).trim() + "..");
+                return out;
+            }
+            int cut = rest.lastIndexOf(' ', room);
+            cut = cut < room / 2 ? room : cut;
+            out.add(in + rest.substring(0, cut).trim());
+            rest = rest.substring(cut).trim();
+        }
+        return out;
+    }
+
+    /** What it does in few words: the part that changes comes first, positions and arguments go. */
+    static String task(Multa m) {
+        if (m.body.isDeadOrDying()) {
+            return "died, comes back";
+        }
+        if (m.body.isSleeping()) {
+            return "asleep";
+        }
+        String t = m.brain.doing();
+        t = t.replaceFirst("^repeating the list \\[[^\\]]*\\] at [-\\d ]+:? ?", "loop: ").replaceFirst("^living its own life at ([^:]*):? ?", "")
+                .replaceAll("\\{([^}]*)\\}?", " $1 ").replaceAll("\"?(name|item|creature|animal|count|to|goal|text|crop|near|from|radius|blocks)\"?:", "").replaceAll("[\"\\[\\]{}]", " ")
+                .replaceAll("\\ba spot for\\b", "").replaceAll(" *, *", ", ").replaceAll(" > .*", "").replace('_', ' ').replaceAll("\\s+", " ").trim();
+        t = t.replaceAll("[ ,:]+$", "");
+        return t.isEmpty() ? m.brain.living() ? "resting" : "nothing" : t;
+    }
+
+    private static String health(Multa m) {
+        return Math.round(m.body.getHealth()) + "/" + m.body.getFoodData().getFoodLevel();
+    }
+
+    /** Everybody sees all multas, their own first. The more there are, the less is told about each. */
+    static List<String> lines(ServerPlayer p) {
+        List<Multa> all = new ArrayList<>(Multa.here());
+        all.sort(java.util.Comparator.comparing((Multa m) -> !m.is.player.equals(p.getUUID())).thenComparing(m -> m.is.number));
         List<String> out = new ArrayList<>();
         Usage.Sum day = Usage.today();
-        if (m == null || m.body == null) {
-            out.addAll(List.of(m == null ? "no multa here" : m.name() + " is not here", "-", "-"));
-        } else {
-            out.add((Multa.here().size() > 1 ? m.name() + ": " : "Doing: ") + Tools.cut(m.brain.doing(), 34));
-            out.add("Health " + Math.round(m.body.getHealth()) + "  Food "
-                    + m.body.getFoodData().getFoodLevel());
-            out.add("At " + Things.at(m.body.blockPosition()));
+        String today = "Today $" + String.format(Locale.ROOT, "%.3f", day.dollars) + " (" + day.requests + ")",
+                month = "Month $" + String.format(Locale.ROOT, "%.2f", Usage.month().dollars) + " of $" + java.math.BigDecimal.valueOf(Settings.now.dollarsPerMonth).stripTrailingZeros().toPlainString();
+        if (all.isEmpty()) {
+            return List.of("no multa here", today, month);
         }
-        out.add("Level " + Settings.now.level + "  Steps " + (m == null ? 0 : m.brain.calls.size()));
-        out.add("Model "
-                + (Settings.now.model.isEmpty() ? "not set" : Tools.cut(Settings.now.model.replaceAll(".*/", ""), 24)));
-        out.add("Memory " + (m == null ? 0 : 100 * m.brain.tokens / Math.max(1, m.brain.window())) + "% full");
-        out.add("Today " + day.requests + " calls, $" + String.format(Locale.ROOT, "%.4f", day.dollars));
-        out.add("Month $" + String.format(Locale.ROOT, "%.3f", Usage.month().dollars) + " of $"
-                + Settings.now.dollarsPerMonth);
-        Runtime r = Runtime.getRuntime();
-        out.add(String.format(
-                Locale.ROOT,
-                "RAM %.1f/%.0f GB  %.0f ms",
-                (r.totalMemory() - r.freeMemory()) / 1073741824.0,
-                r.maxMemory() / 1073741824.0,
-                Companion.server.getAverageTickTimeNanos() / 1e6));
+        if (all.size() == 1) {
+            Multa m = all.getFirst();
+            out.add(m.name() + (Bond.free(m) ? ", villager" : " of " + Tools.cut(m.is.playerName, 14)));
+            out.addAll(wrap(task(m), 4));
+            if (m.brain.living()) {
+                m.life.steps.stream().filter(s -> s.state.equals("open")).skip(1).findFirst().ifPresent(s -> out.addAll(wrap("Next: " + s.text.replaceAll("[\"{}]", " ").replaceAll("\\w+ *:", "").replace('_', ' '), 2)));
+            }
+            out.add("Health " + Math.round(m.body.getHealth()) + "  Food " + m.body.getFoodData().getFoodLevel());
+            out.add(m.is.player.equals(p.getUUID()) || Talk.admin(p) ? "At " + Things.at(m.body.blockPosition()) : p.level() != m.body.level() ? "in another dimension" : "Look " + Bond.way(p.blockPosition(), m.body.blockPosition()));
+            out.add(today);
+            out.add(month);
+            out.addAll(wrap(Settings.now.model.isEmpty() ? "no model" : Settings.now.model.replaceAll(".*/", ""), 1));
+            out.add("Level " + Settings.now.level + "  Memory " + 100 * m.brain.tokens / Math.max(1, m.brain.window()) + "%");
+            Runtime r = Runtime.getRuntime();
+            out.add(String.format(Locale.ROOT, "RAM %.1f/%.0f GB %.0f ms", (r.totalMemory() - r.freeMemory()) / 1073741824.0, r.maxMemory() / 1073741824.0, Companion.server.getAverageTickTimeNanos() / 1e6));
+            return out.size() > HIGH ? out.subList(0, HIGH) : out;
+        }
+        int room = HIGH - 2, each = room / all.size(); // lines for each multa
+        for (Multa m : all) {
+            if (out.size() >= room) {
+                break;
+            }
+            if (each >= 3) {
+                out.add(Tools.cut(m.name() + " " + (Bond.free(m) ? "villager" : m.is.playerName), WIDE - 6) + " " + health(m));
+                out.addAll(wrap("  " + task(m), Math.min(3, each - 1)).stream().map(l -> l.startsWith(" ") ? l : " " + l).toList());
+            } else if (each == 2) {
+                out.add(Tools.cut(m.name() + " " + (Bond.free(m) ? "villager" : m.is.playerName), WIDE - 6) + " " + health(m));
+                out.addAll(wrap(task(m), 1).stream().map(l -> " " + l).toList());
+            } else {
+                out.addAll(wrap(m.is.number + " " + task(m), 1));
+            }
+        }
+        if (all.size() > room) {
+            out.set(room - 1, "and " + (all.size() - room + 1) + " more");
+        }
+        out.add(today);
+        out.add(month);
         return out;
     }
 }

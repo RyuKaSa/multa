@@ -30,14 +30,43 @@ final class Settings {
         int x, y, z;
         /** Nothing closer than this is broken unless a player asks for it. */
         int radius;
+        /** The number of the multa that keeps it for itself; 0: everybody may know it. */
+        int owner;
+
+        /** All multas leave it alone, but only its owner knows the name and where it is. */
+        boolean known() {
+            return owner == 0 || Multa.cur != null && Multa.cur.is.number == owner;
+        }
     }
 
     static final class World {
+        /** The places with more than 50 blocks have been brought down to that once. */
+        boolean closer;
         /** Numbers are never used twice. */
         int next = 1;
 
         Map<String, Place> places = new TreeMap<>();
         List<Multa.Saved> multas = new ArrayList<>();
+
+        /** The places this multa may know, by the name it uses. */
+        Map<String, Place> places() {
+            Map<String, Place> out = new TreeMap<>();
+            places.forEach((k, p) -> {
+                if (p.known()) {
+                    out.put(name(k), p);
+                }
+            });
+            return out;
+        }
+    }
+
+    /** Two multas may both have a "farm": the private ones are kept as "#3 farm". */
+    static String name(String key) {
+        return key.replaceFirst("^#\\d+ ", "");
+    }
+
+    static String key(String name) {
+        return "#" + Multa.cur.is.number + " " + name;
     }
 
     /** Who may change settings. Empty: the host of a solo world, and all operators of a server. */
@@ -61,8 +90,22 @@ final class Settings {
     }
 
     // the rules, see RULES
-    int radius = 100, together = 5, steps = 60, weak = 7, guardRange = 16, pickup = 3, askFood = 10, fire = 16;
+    /** The radius of 100 blocks has been brought down to 50 here. */
+    boolean closer;
+    /** May a multa hit players and other multas, if it wants to? */
+    boolean hits = true;
+    /** So many days without its boss, and a companion is a villager again; 0: never. */
+    double bossDays = 7;
+    /** Land around each multa, in chunks: what is running and what is loaded; 0 = as around a player. */
+    int runs = 4, sees = 8;
+    int radius = 50, together = 5, steps = 60, weak = 7, guardRange = 16, pickup = 3, askFood = 10, fire = 16;
     int back = 2;
+    /** How often a day the model is asked for its own life. */
+    int thoughts = 40;
+    /** How many multas a player may have, by name in small letters; others: one, admins as many as there may be together. */
+    Map<String, Integer> allow = new TreeMap<>();
+    /** How many talks a day each one begins; below 0: as the money allows. */
+    double talks = -1;
     boolean plan = true, asked = true, share, stay, bell = true, command = true;
     double dollarsPerPlayer;
 
@@ -121,6 +164,20 @@ final class Settings {
                     s -> s.asked ? 1 : 0,
                     (s, v) -> s.asked = v > 0),
             new Rule(
+                    "hit-players",
+                    "a multa may hit players and other multas if it decides to; by itself it never does",
+                    0,
+                    1,
+                    s -> s.hits ? 1 : 0,
+                    (s, v) -> s.hits = v > 0),
+            new Rule(
+                    "boss-days",
+                    "after so many days without its boss a companion goes its own way as a villager; 0 = never",
+                    0,
+                    3650,
+                    s -> s.bossDays,
+                    (s, v) -> s.bossDays = v),
+            new Rule(
                     "share",
                     "everybody may give tasks to every multa, not only to their own",
                     0,
@@ -157,6 +214,20 @@ final class Settings {
                     (s, v) -> s.command = v > 0),
             new Rule("plan", "write a plan before longer tasks", 0, 1, s -> s.plan ? 1 : 0, (s, v) -> s.plan = v > 0),
             new Rule(
+                    "life-thoughts",
+                    "how often a day a multa that lives its own life may ask the model for a new plan; 0 = never, then it only does its daily work",
+                    0,
+                    500,
+                    s -> s.thoughts,
+                    (s, v) -> s.thoughts = (int) v),
+            new Rule(
+                    "talks",
+                    "how likely each multa begins a talk with the others in a game day, 0 to 1; -1 = by itself, the more money is left the more",
+                    -1,
+                    1.0001,
+                    s -> s.talks,
+                    (s, v) -> s.talks = Math.min(1, v)),
+            new Rule(
                     "together",
                     "how many multas may be in the world at once",
                     1,
@@ -191,6 +262,8 @@ final class Settings {
                     32,
                     s -> s.guardRange,
                     (s, v) -> s.guardRange = (int) v),
+            new Rule("land-running", "chunks around each multa where creatures, crops and machines go on; 0 = as around a player. Less makes the server faster", 0, 32, s -> s.runs, (s, v) -> s.runs = (int) v),
+            new Rule("land-loaded", "chunks around each multa that are loaded, which is how far it can see; 0 = as around a player", 0, 31, s -> s.sees, (s, v) -> s.sees = (int) v),
             new Rule(
                     "ask-food-minutes",
                     "asks for food at most this often; 0 = never",
@@ -222,7 +295,12 @@ final class Settings {
             Path file = CONFIG.resolve("settings.json");
             if (Files.exists(file)) {
                 now = GSON.fromJson(Files.readString(file), Settings.class);
+                if (!now.closer) { // until 1.13 it was 100, which was too much
+                    now.radius = Math.min(50, now.radius);
+                    now.closer = true;
+                }
             } else {
+                now.closer = true;
                 write(file, GSON.toJson(now));
             }
         } catch (IOException | JsonParseException e) {
@@ -235,10 +313,18 @@ final class Settings {
         world = new World();
         try {
             Files.createDirectories(dir);
+            backup();
             Path file = dir.resolve("world.json");
             if (Files.exists(file)) {
                 world = GSON.fromJson(Files.readString(file), World.class);
+                if (!world.closer) {
+                    world.places.values().forEach(p -> p.radius = Math.min(50, p.radius));
+                }
+                world.multas.stream() // from before places were private
+                        .filter(m -> world.places.get(m.home) instanceof Place p && p.owner == 0)
+                        .forEach(m -> world.places.get(m.home).owner = m.number);
             }
+            world.closer = true;
         } catch (IOException | JsonParseException e) {
             throw new IllegalStateException(dir + "/world.json cannot be read", e);
         }
@@ -248,6 +334,91 @@ final class Settings {
         write(CONFIG.resolve("settings.json"), GSON.toJson(now));
         if (dir != null) {
             write(dir.resolve("world.json"), GSON.toJson(world));
+        }
+    }
+
+    /**
+     * Reads a memory in the folder of the world, or gives null if there is none. One that cannot be read is never lost:
+     * it is put aside, and the newest copy that can be read takes its place.
+     */
+    static <T> T read(String name, java.lang.reflect.Type type) {
+        Path file = dir.resolve(name);
+        try {
+            if (!Files.exists(file)) {
+                return null;
+            }
+            T out = GSON.fromJson(Files.readString(file), type);
+            if (out != null) {
+                return out;
+            }
+        } catch (Exception e) {
+            Companion.LOG.warn("{} is unreadable", file, e);
+        }
+        try {
+            Files.move(file, file.resolveSibling(name + ".broken-" + System.currentTimeMillis()));
+        } catch (IOException e) {
+            Companion.LOG.warn("could not put {} aside", file, e);
+        }
+        for (Path b : backups()) {
+            try {
+                if (Files.exists(b.resolve(name))) {
+                    T out = GSON.fromJson(Files.readString(b.resolve(name)), type);
+                    if (out != null) {
+                        Companion.LOG.warn("took {} from {}", name, b);
+                        return out;
+                    }
+                }
+            } catch (Exception e) {
+                Companion.LOG.warn("{} in {} is unreadable too", name, b, e);
+            }
+        }
+        return null;
+    }
+
+    /** Newest first. */
+    private static List<Path> backups() {
+        Path all = dir.resolve("backup");
+        if (!Files.isDirectory(all)) {
+            return List.of();
+        }
+        try (var s = Files.list(all)) {
+            return s.filter(Files::isDirectory).sorted(java.util.Comparator.reverseOrder()).toList();
+        } catch (IOException e) {
+            return List.of();
+        }
+    }
+
+    /** Before a new version touches the memory, and once a day, everything is copied; the last ten copies stay. */
+    private static void backup() {
+        try {
+            Path stamp = dir.resolve("version.txt");
+            String now = Platform.version(), old = Files.exists(stamp) ? Files.readString(stamp).trim() : "before";
+            String day = java.time.LocalDate.now().toString(), name = day + "-" + old.replaceAll("[^A-Za-z0-9.+-]", "_");
+            Path to = dir.resolve("backup").resolve(name);
+            if (!Files.exists(to)) {
+                List<Path> files;
+                try (var s = Files.list(dir)) {
+                    files = s.filter(f -> f.toString().endsWith(".json")).toList();
+                }
+                if (!files.isEmpty()) {
+                    Files.createDirectories(to);
+                    for (Path f : files) {
+                        Files.copy(f, to.resolve(f.getFileName()), StandardCopyOption.REPLACE_EXISTING);
+                    }
+                }
+                List<Path> all = backups();
+                for (Path b : all.subList(Math.min(10, all.size()), all.size())) {
+                    try (var s = Files.list(b)) {
+                        for (Path f : s.toList()) {
+                            Files.delete(f);
+                        }
+                    }
+                    Files.delete(b);
+                }
+            }
+            write(stamp, now);
+        } catch (IOException e) {
+            Companion.LOG.warn("could not copy the memory", e);
         }
     }
 

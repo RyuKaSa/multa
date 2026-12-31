@@ -127,12 +127,12 @@ final class Simple {
     }
 
     private static boolean block(String id) {
-        return id.matches("[a-z0-9_]+") && BuiltInRegistries.BLOCK.containsKey(Identifier.withDefaultNamespace(id));
+        return id.matches("([a-z0-9_.]+:)?[a-z0-9_/]+") && BuiltInRegistries.BLOCK.containsKey(Identifier.parse(id));
     }
 
     private static String item(String what) {
-        return real(what, s -> ITEMS.containsKey(s) || s.matches("[a-z0-9_]+") && Recipes.exists(s)) instanceof String s
-                ? ITEMS.getOrDefault(s, s)
+        return real(what, s -> ITEMS.containsKey(s) || Recipes.exists(Things.full(s))) instanceof String s
+                ? ITEMS.getOrDefault(s, Things.full(s))
                 : null;
     }
 
@@ -152,7 +152,7 @@ final class Simple {
             boolean known = to.equals("home")
                     || Works.player(to) != null
                     || to.matches("-?\\d+ -?\\d+ -?\\d+")
-                    || Settings.world.places.keySet().stream()
+                    || Settings.world.places().keySet().stream()
                             .anyMatch(p -> Things.clean(p).equals(Things.clean(to)));
             return known
                     ? tool(null, "go_to", "to", to).run.get()
@@ -205,6 +205,16 @@ final class Simple {
         }
         if (!once.equals(order)) {
             List<Step> s = parse(once, who, before);
+            if (s != null && s.size() > 1 && s.stream().allMatch(x -> x.tool != null)) {
+                com.google.gson.JsonArray all = new com.google.gson.JsonArray();
+                s.forEach(x -> {
+                    com.google.gson.JsonObject o = new com.google.gson.JsonObject();
+                    o.addProperty("tool", x.tool);
+                    o.add("args", x.args);
+                    all.add(o);
+                });
+                return List.of(tool("I do that in turn until you tell me to stop.", "repeat", "steps", all));
+            }
             return s == null || s.size() != 1 || s.getFirst().tool == null
                     ? null
                     : List.of(tool("I do that until you tell me to stop.", "repeat", "tool", s.getFirst().tool, "args", s.getFirst().args));
@@ -228,7 +238,7 @@ final class Simple {
             String p = person(m.group(1), who);
             return p == null ? null : List.of(tool("I follow " + p + ".", "follow", "player", p));
         }
-        if ((m = Pattern.compile("(?:guard|protect|defend)(?: (.+))?").matcher(t)).matches()) {
+        if ((m = Pattern.compile("(?:guard|protect|defend|patrol)(?: around)?(?: (.+))?").matcher(t)).matches()) {
             String at = m.group(1) == null ? "" : m.group(1).replaceAll("^(the|this|our|my) ", ""),
                     p = person(m.group(1), who);
             return p != null

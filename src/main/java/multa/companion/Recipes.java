@@ -53,12 +53,13 @@ final class Recipes {
     }
 
     static Item item(String name) {
-        return BuiltInRegistries.ITEM.getValue(Identifier.withDefaultNamespace(name));
+        Identifier i = Identifier.tryParse(name);
+        return i == null ? net.minecraft.world.item.Items.AIR : BuiltInRegistries.ITEM.getValue(i);
     }
 
     static boolean exists(String name) {
-        return Identifier.tryParse(name) != null
-                && BuiltInRegistries.ITEM.containsKey(Identifier.withDefaultNamespace(name));
+        Identifier i = name.isEmpty() ? null : Identifier.tryParse(name);
+        return i != null && !name.equals("air") && BuiltInRegistries.ITEM.containsKey(i);
     }
 
     static void load() {
@@ -126,6 +127,22 @@ final class Recipes {
             String[] p = s.split(":");
             digs(p[0], Double.parseDouble(p[2]), p[1].split(","));
         }
+        BuiltInRegistries.BLOCK.stream() // ores of mods: raw_tin comes from tin_ore, others drop what they are called
+                .filter(b -> Things.ore(b.defaultBlockState()) && Things.id(b.defaultBlockState()).indexOf(':') > 0)
+                .map(b -> Things.id(b.defaultBlockState()))
+                .sorted()
+                .forEach(id -> {
+                    String mod = id.substring(0, id.indexOf(':') + 1),
+                            kind = Things.bare(id).replaceFirst("_ore.*$", "").replaceFirst("^(deepslate|nether|end|endstone|stone)_", "");
+                    for (String item : List.of(mod + "raw_" + kind, mod + kind, mod + kind + "_raw", mod + kind + "_gem")) {
+                        if (exists(item)) {
+                            List<String> blocks = new ArrayList<>(DIGS.getOrDefault(item, List.of()));
+                            blocks.add(id);
+                            digs(item, 15, blocks.toArray(String[]::new));
+                            break;
+                        }
+                    }
+                });
         drops(5, "cow", "beef", "leather");
         drops(5, "pig", "porkchop");
         drops(5, "sheep", "mutton", "white_wool");
@@ -210,12 +227,31 @@ final class Recipes {
         return sum / w.makes;
     }
 
-    /** Something of which there is some, else what is easiest to get. */
+    /** Can be made at once from what is there: planks of the wood in the bag, not of the wood that is common elsewhere. */
+    private static int at(String item, Map<String, Integer> have) {
+        int most = 0;
+        for (Way w : ways(item)) {
+            if (!w.furnace) {
+                int n = Integer.MAX_VALUE;
+                for (List<String> p : w.parts) {
+                    n = Math.min(n, p.stream().mapToInt(o -> have.getOrDefault(o, 0)).max().orElse(0));
+                }
+                most = Math.max(most, w.parts.isEmpty() ? 0 : n);
+            }
+        }
+        return most;
+    }
+
+    /** Something of which there is some, else what can be made from it, else what is easiest to get. */
+    /** The wood that grows where it is; empty if there are no trees. */
+    static String wood = "";
+
     static String choose(List<String> options, Map<String, Integer> have) {
         String best = null;
         double least = Double.MAX_VALUE;
         for (String o : options) {
-            double c = have.getOrDefault(o, 0) > 0 ? -have.get(o) : cost(o);
+            int made = have.isEmpty() || have.getOrDefault(o, 0) > 0 || options.size() == 1 ? 0 : at(o, have);
+            double c = have.getOrDefault(o, 0) > 0 ? -1000 - have.get(o) : made > 0 ? -Math.min(900, made) : cost(o) * (!wood.isEmpty() && o.replaceFirst("^stripped_", "").startsWith(wood + "_") ? 0.9 : 1);
             if (c < least) {
                 least = c;
                 best = o;
@@ -240,6 +276,7 @@ final class Recipes {
     static Way best(String item, boolean furnace, Map<String, Integer> have) {
         return ways(item).stream()
                 .filter(w -> w.furnace == furnace)
+                .filter(w -> !item.equals("white_wool") || w.parts.stream().noneMatch(o -> o.stream().allMatch(i -> i.endsWith("_dye") && !have.containsKey(i)))) // a sheep is easier to find than bones for the dye
                 .min(Comparator.comparingDouble(w -> price(w, have)))
                 .orElse(null);
     }
@@ -257,6 +294,21 @@ final class Recipes {
         }
         return out;
     }
+
+    /** Would wood of another tree do as well for this recipe? */
+    static boolean anyWood(Way w, String item) {
+        if (!item.matches(WOOD)) {
+            return false;
+        }
+        for (List<String> options : w.parts) {
+            if (options.contains(item) && options.stream().filter(o -> o.matches(WOOD)).map(o -> o.replaceFirst("^stripped_", "").replaceFirst("_(log|wood|planks)$", "")).distinct().count() > 3) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static final String WOOD = "(?!.*(crimson|warped|bamboo)).*_(log|planks)";
 
     static String describe(String item) {
         if (ways(item).isEmpty()) {

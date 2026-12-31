@@ -17,6 +17,10 @@ import net.minecraft.world.InteractionResult;
 
 /** The part that is only for Fabric. */
 public final class Platform implements ModInitializer {
+    static String version() {
+        return FabricLoader.getInstance().getModContainer("multa").map(m -> m.getMetadata().getVersion().getFriendlyString()).orElse("?");
+    }
+
     static Path game() {
         return FabricLoader.getInstance().getGameDir();
     }

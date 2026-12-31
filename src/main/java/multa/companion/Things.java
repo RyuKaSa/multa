@@ -1,6 +1,7 @@
 package multa.companion;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
@@ -8,6 +9,7 @@ import java.util.function.Predicate;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.resources.Identifier;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.item.BlockItem;
@@ -17,12 +19,50 @@ import net.minecraft.world.level.block.state.BlockState;
 
 /** Short names for blocks, items and creatures, and the groups people talk about ("mob drops", "ores"). */
 final class Things {
+    /** Things of the game itself have a short name, those of a mod have the name of the mod in front: create:brass_ingot. */
+    static String name(Identifier i) {
+        return i.getNamespace().equals("minecraft") ? i.getPath() : i.toString();
+    }
+
+    /** The name without the mod in front, to see what kind of thing it is. */
+    static String bare(String id) {
+        return id.substring(id.indexOf(':') + 1);
+    }
+
+    /** Is this what somebody means by that name? Without a mod in front it may also be the thing of a mod. */
+    static boolean means(String wish, String id) {
+        return id.equals(wish) || wish.indexOf(':') < 0 && id.indexOf(':') >= 0 && bare(id).equals(wish);
+    }
+
+    private static final Map<String, String> FULL = new HashMap<>();
+
+    /** The full name of an item: "brass_ingot" becomes "create:brass_ingot" if the game itself has none. Unknown names stay. */
+    static String full(String name) {
+        String n = clean(name);
+        if (n.isEmpty() || n.indexOf(':') >= 0 || Recipes.exists(n)) {
+            return n;
+        }
+        if (FULL.isEmpty()) {
+            BuiltInRegistries.ITEM.keySet().stream()
+                    .filter(i -> !i.getNamespace().equals("minecraft"))
+                    .sorted()
+                    .forEach(i -> FULL.putIfAbsent(i.getPath(), i.toString()));
+            FULL.putIfAbsent("", "");
+        }
+        List<String> have = Acts.me() == null
+                ? List.of()
+                : count(Acts.me().getInventory().getNonEquipmentItems()).keySet().stream()
+                        .filter(i -> bare(i).equals(n))
+                        .toList();
+        return !have.isEmpty() ? have.getFirst() : FULL.getOrDefault(n, n); // two mods may have the same; the one in the bag is meant
+    }
+
     static String id(BlockState s) {
-        return BuiltInRegistries.BLOCK.getKey(s.getBlock()).getPath();
+        return name(BuiltInRegistries.BLOCK.getKey(s.getBlock()));
     }
 
     static String id(Item i) {
-        return BuiltInRegistries.ITEM.getKey(i).getPath();
+        return name(BuiltInRegistries.ITEM.getKey(i));
     }
 
     static String id(ItemStack s) {
@@ -30,7 +70,7 @@ final class Things {
     }
 
     static String id(Entity e) {
-        return BuiltInRegistries.ENTITY_TYPE.getKey(e.getType()).getPath();
+        return name(BuiltInRegistries.ENTITY_TYPE.getKey(e.getType()));
     }
 
     static String clean(String name) {
@@ -39,6 +79,27 @@ final class Things {
                 .replace("minecraft:", "")
                 .replace(' ', '_')
                 .replace('-', '_');
+    }
+
+    private static final net.minecraft.tags.TagKey<net.minecraft.world.level.block.Block>
+            ORE = common("ores"), STONES = common("stones");
+
+    /** The tags that all mods share, whatever the loader. */
+    private static net.minecraft.tags.TagKey<net.minecraft.world.level.block.Block> common(String name) {
+        return net.minecraft.tags.TagKey.create(
+                net.minecraft.core.registries.Registries.BLOCK, Identifier.fromNamespaceAndPath("c", name));
+    }
+
+    static boolean ore(BlockState s) {
+        return s.is(ORE) || NAMED.computeIfAbsent(s.getBlock(), b -> bare(id(s)).matches(".*_ore|.*_ore_(poor|dense)|ancient_debris"));
+    }
+
+    /** Which blocks are called an ore: looking at names is slow, and they never change. */
+    private static final Map<net.minecraft.world.level.block.Block, Boolean> NAMED = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /** Rock of the ground, also of other mods. */
+    static boolean rock(BlockState s) {
+        return s.is(STONES);
     }
 
     static final List<String> GROUPS = List.of(
@@ -69,7 +130,7 @@ final class Things {
 
     /** Every item belongs to exactly one group; the first that fits. */
     static String group(ItemStack s) {
-        String n = id(s);
+        String n = bare(id(s));
         if (n.matches(ORES)) {
             return "ores";
         }
@@ -135,9 +196,9 @@ final class Things {
                 out = out.or(s -> group(s).equals(group));
             } else if (w.contains("*")) {
                 String pattern = w.replace("*", ".*");
-                out = out.or(s -> id(s).matches(pattern));
+                out = out.or(s -> id(s).matches(pattern) || w.indexOf(':') < 0 && bare(id(s)).matches(pattern));
             } else {
-                out = out.or(s -> id(s).equals(w) || w.endsWith("s") && id(s).equals(w.substring(0, w.length() - 1)));
+                out = out.or(s -> means(w, id(s)) || w.endsWith("s") && means(w.substring(0, w.length() - 1), id(s)));
             }
         }
         Predicate<ItemStack> all = out;

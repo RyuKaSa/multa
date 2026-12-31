@@ -37,9 +37,9 @@ final class Companion {
         LATER.clear();
         Settings.open(s.getWorldPath(LevelResource.ROOT).resolve("multa"));
         Guard.load();
-        Chests.load();
         Usage.load();
         Multa.open();
+        Village.open();
     }
 
     static void opened(MinecraftServer s) {
